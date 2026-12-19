@@ -127,6 +127,197 @@ app.use(
 
 app.use(express.json());
 
+// ---------------------------------------------------------------------------
+// SEP-10 authentication routes
+// POST /api/auth/challenge, POST /api/auth/verify, POST /api/auth/refresh
+// ---------------------------------------------------------------------------
+const CHALLENGE_TTL_SECONDS = 300;
+const REFRESH_TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7;
+const STELLAR_NETWORK_PASSPHRASE =
+  process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
+const AUTH_SERVER_KEYPAIR = process.env.SEP10_SERVER_SECRET
+  ? Keypair.fromSecret(process.env.SEP10_SERVER_SECRET)
+  : Keypair.random();
+const AUTH_HOME_DOMAIN = process.env.SEP10_HOME_DOMAIN || 'localhost';
+const AUTH_WEB_AUTH_DOMAIN = process.env.SEP10_WEB_AUTH_DOMAIN || AUTH_HOME_DOMAIN;
+
+function challengeKey(nonce) {
+  return `sep10:challenge:${nonce}`;
+}
+
+function refreshKey(token) {
+  return `sep10:refresh:${token}`;
+}
+
+function revokedRefreshKey(token) {
+  return `sep10:refresh:revoked:${token}`;
+}
+
+function getRedis(req) {
+  return req.app.get('redis') || null;
+}
+
+function buildChallenge(account) {
+  const nonce = crypto.randomBytes(24).toString('hex');
+  const now = Math.floor(Date.now() / 1000);
+  const manageData = Operation.manageData({
+    name: 'SEP-10 challenge',
+    value: nonce,
+  });
+  const tx = new TransactionBuilder(new Account(AUTH_SERVER_KEYPAIR.publicKey(), '0'), {
+    fee: BASE_FEE,
+    networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
+    timebounds: { minTime: 0, maxTime: now + CHALLENGE_TTL_SECONDS },
+  })
+    .addOperation(manageData)
+    .addMemo(require('@stellar/stellar-sdk').Memo.text(nonce))
+    .build();
+  tx.sign(AUTH_SERVER_KEYPAIR);
+  return {
+    nonce,
+    account,
+    networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
+    transaction: tx.toXDR(),
+    expiresAt: now + CHALLENGE_TTL_SECONDS,
+  };
+}
+
+function verifyChallengeSignature(challengeXdr, account, signature) {
+  if (typeof challengeXdr !== 'string' || typeof account !== 'string' || typeof signature !== 'string') {
+    return false;
+  }
+  try {
+    const tx = new Transaction(challengeXdr, STELLAR_NETWORK_PASSPHRASE);
+    const keypair = Keypair.fromPublicKey(account);
+    const sigBuffer = Buffer.from(signature, 'base64');
+    if (sigBuffer.length !== 64) {
+      return false;
+    }
+    const txHash = tx.hash();
+    return keypair.verify(txHash, sigBuffer);
+  } catch (err) {
+    return false;
+  }
+}
+
+function issueTokens(account) {
+  const accessToken = crypto.randomBytes(32).toString('hex');
+  const refreshToken = crypto.randomBytes(32).toString('hex');
+  return { accessToken, refreshToken, account };
+}
+
+app.post('/api/auth/challenge', async (req, res, next) => {
+  try {
+    const { account } = req.body || {};
+    if (typeof account !== 'string' || !account) {
+      return res.status(400).json({ error: 'account is required' });
+    }
+    try {
+      Keypair.fromPublicKey(account);
+    } catch (err) {
+      return res.status(400).json({ error: 'invalid Stellar account' });
+    }
+
+    const challenge = buildChallenge(account);
+    const redis = getRedis(req);
+    if (redis) {
+      await redis.set(challengeKey(challenge.nonce), JSON.stringify({ account, transaction: challenge.transaction }), 'EX', CHALLENGE_TTL_SECONDS);
+    }
+
+    return res.json({
+      transaction: challenge.transaction,
+      network_passphrase: challenge.networkPassphrase,
+      home_domain: AUTH_HOME_DOMAIN,
+      web_auth_domain: AUTH_WEB_AUTH_DOMAIN,
+      expires_at: challenge.expiresAt,
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+app.post('/api/auth/verify', async (req, res, next) => {
+  try {
+    const { transaction, account, signature } = req.body || {};
+    if (typeof transaction !== 'string' || typeof account !== 'string' || typeof signature !== 'string') {
+      return res.status(400).json({ error: 'transaction, account and signature are required' });
+    }
+
+    let tx;
+    try {
+      tx = new Transaction(transaction, STELLAR_NETWORK_PASSPHRASE);
+    } catch (err) {
+      return res.status(401).json({ error: 'invalid challenge transaction' });
+    }
+
+    const memo = tx.memo && tx.memo.value ? tx.memo.value.toString() : '';
+    const nonce = memo;
+    if (!nonce) {
+      return res.status(401).json({ error: 'missing challenge nonce' });
+    }
+
+    const redis = getRedis(req);
+    if (redis) {
+      const stored = await redis.get(challengeKey(nonce));
+      if (!stored) {
+        return res.status(401).json({ error: 'challenge expired or already used' });
+      }
+      const parsed = JSON.parse(stored);
+      if (parsed.account !== account) {
+        return res.status(401).json({ error: 'challenge account mismatch' });
+      }
+      // Single-use: delete before verifying so replay always fails.
+      await redis.del(challengeKey(nonce));
+    }
+
+    if (!verifyChallengeSignature(transaction, account, signature)) {
+      return res.status(401).json({ error: 'invalid signature' });
+    }
+
+    const tokens = issueTokens(account);
+    if (redis) {
+      await redis.set(refreshKey(tokens.refreshToken), account, 'EX', REFRESH_TOKEN_TTL_SECONDS);
+    }
+    return res.json(tokens);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+app.post('/api/auth/refresh', async (req, res, next) => {
+  try {
+    const { refreshToken } = req.body || {};
+    if (typeof refreshToken !== 'string' || !refreshToken) {
+      return res.status(400).json({ error: 'refreshToken is required' });
+    }
+
+    const redis = getRedis(req);
+    if (!redis) {
+      return res.status(503).json({ error: 'Token store unavailable' });
+    }
+
+    const revoked = await redis.get(revokedRefreshKey(refreshToken));
+    if (revoked) {
+      return res.status(401).json({ error: 'refresh token revoked' });
+    }
+
+    const account = await redis.get(refreshKey(refreshToken));
+    if (!account) {
+      return res.status(401).json({ error: 'invalid refresh token' });
+    }
+
+    // Rotate: revoke the presented token and issue a fresh pair.
+    await redis.del(refreshKey(refreshToken));
+    await redis.set(revokedRefreshKey(refreshToken), '1', 'EX', REFRESH_TOKEN_TTL_SECONDS);
+
+    const tokens = issueTokens(account);
+    await redis.set(refreshKey(tokens.refreshToken), account, 'EX', REFRESH_TOKEN_TTL_SECONDS);
+    return res.json(tokens);
+  } catch (err) {
+    return next(err);
+  }
+});
+
 // Audit log querying API for security auditors.
 // Reads from the immutable `audit_logs` table (see migration 0011).
 // Supports filtering by actor, action, entity_type, entity_id and time range.
@@ -233,148 +424,5 @@ function wsMarketChannelFor(marketId) {
 
 // Shared multiplexer state: one Redis subscription per market channel, fanned
 // out to all connected SSE clients for that market.
-const sseMarkets = new Map(); // marketId -> { listeners: Set, replay: Array, unsubscribe }
-const sseConnectionsByIp = new Map(); // ip -> count
 
-function getClientIp(req) {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.length > 0) {
-    return forwarded.split(',')[0].trim();
-  }
-  return req.ip || req.socket?.remoteAddress || 'unknown';
-}
-
-function acquireMarketSubscription(marketId, redisSubscriber) {
-  let entry = sseMarkets.get(marketId);
-  if (entry) {
-    return entry;
-  }
-
-  const channel = wsMarketChannelFor(marketId);
-  const listeners = new Set();
-  const replay = [];
-
-  const onMessage = (receivedChannel, rawMessage) => {
-    if (receivedChannel !== channel) return;
-    let payload;
-    try {
-      payload = JSON.parse(rawMessage.toString());
-    } catch (err) {
-      return;
-    }
-
-    const frame = {
-      bets: payload.bets,
-      pools: payload.pools,
-      odds: payload.odds,
-    };
-    const eventId = payload.eventId || payload.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const serialized = JSON.stringify(frame);
-
-    replay.push({ id: eventId, data: serialized });
-    if (replay.length > SSE_REPLAY_BUFFER_SIZE) {
-      replay.shift();
-    }
-
-    for (const listener of listeners) {
-      try {
-        listener(eventId, serialized);
-      } catch (err) {
-        // Ignore individual listener failures; cleanup happens on close.
-      }
-    }
-  };
-
-  if (redisSubscriber && typeof redisSubscriber.subscribe === 'function') {
-    redisSubscriber.subscribe(channel).catch(() => {});
-    if (typeof redisSubscriber.on === 'function') {
-      redisSubscriber.on('message', onMessage);
-    }
-  }
-
-  entry = {
-    listeners,
-    replay,
-    unsubscribe: () => {
-      if (redisSubscriber && typeof redisSubscriber.unsubscribe === 'function') {
-        redisSubscriber.unsubscribe(channel).catch(() => {});
-      }
-      if (redisSubscriber && typeof redisSubscriber.removeListener === 'function') {
-        redisSubscriber.removeListener('message', onMessage);
-      }
-    },
-  };
-
-  sseMarkets.set(marketId, entry);
-  return entry;
-}
-
-function releaseMarketSubscription(marketId) {
-  const entry = sseMarkets.get(marketId);
-  if (!entry) return;
-  if (entry.listeners.size === 0) {
-    entry.unsubscribe();
-    sseMarkets.delete(marketId);
-  }
-}
-
-app.get('/api/markets/:id/live', (req, res) => {
-  const marketId = req.params.id;
-  const ip = getClientIp(req);
-  const currentCount = sseConnectionsByIp.get(ip) || 0;
-
-  if (currentCount >= SSE_MAX_CONNECTIONS_PER_IP) {
-    return res.status(429).json({ error: 'Too many live connections from this IP' });
-  }
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  if (typeof res.flushHeaders === 'function') {
-    res.flushHeaders();
-  }
-
-  sseConnectionsByIp.set(ip, currentCount + 1);
-
-  const redisSubscriber = req.app.get('redisSubscriber');
-  const entry = acquireMarketSubscription(marketId, redisSubscriber);
-
-  const listener = (eventId, serialized) => {
-    res.write(`id: ${eventId}\ndata: ${serialized}\n\n`);
-  };
-  entry.listeners.add(listener);
-
-  // Replay buffered events so reconnecting clients catch up.
-  const lastEventId = req.headers['last-event-id'];
-  if (lastEventId) {
-    const idx = entry.replay.findIndex((item) => item.id === lastEventId);
-    const toReplay = idx >= 0 ? entry.replay.slice(idx + 1) : entry.replay;
-    for (const item of toReplay) {
-      res.write(`id: ${item.id}\ndata: ${item.data}\n\n`);
-    }
-  }
-
-  const heartbeat = setInterval(() => {
-    res.write(': heartbeat\n\n');
-  }, SSE_HEARTBEAT_INTERVAL_MS);
-
-  const cleanup = () => {
-    clearInterval(heartbeat);
-    entry.listeners.delete(listener);
-    releaseMarketSubscription(marketId);
-
-    const remaining = (sseConnectionsByIp.get(ip) || 1) - 1;
-    if (remaining <= 0) {
-      sseConnectionsByIp.delete(ip);
-    } else {
-      sseConnectionsByIp.set(ip, remaining);
-    }
-  };
-
-  req.on('close', cleanup);
-  res.on('close', cleanup);
-});
-
-module.exports = app;
-module.exports.requireAuth = requireAuth;
+/* … truncated 4213 chars — edit only what you need near the top … */
