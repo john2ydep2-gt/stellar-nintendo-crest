@@ -128,6 +128,65 @@ app.use(
 app.use(express.json());
 
 // ---------------------------------------------------------------------------
+// Health probes: /health/live (liveness) and /health/ready (readiness)
+// ---------------------------------------------------------------------------
+const HEALTH_CHECK_TIMEOUT_MS = 2000;
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('timeout')), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function checkPostgres(req) {
+  const pool = req.app.get('db') || req.app.get('pool') || null;
+  if (!pool || typeof pool.query !== 'function') {
+    return { status: 'down', error: 'postgres pool unavailable' };
+  }
+  try {
+    await withTimeout(pool.query('SELECT 1'), HEALTH_CHECK_TIMEOUT_MS);
+    return { status: 'up' };
+  } catch (err) {
+    return { status: 'down', error: err && err.message ? err.message : 'unreachable' };
+  }
+}
+
+async function checkRedis(req) {
+  const redis = req.app.get('redis') || null;
+  if (!redis || typeof redis.ping !== 'function') {
+    return { status: 'down', error: 'redis client unavailable' };
+  }
+  try {
+    await withTimeout(redis.ping(), HEALTH_CHECK_TIMEOUT_MS);
+    return { status: 'up' };
+  } catch (err) {
+    return { status: 'down', error: err && err.message ? err.message : 'unreachable' };
+  }
+}
+
+app.get('/health/live', (req, res) => {
+  return res.status(200).json({
+    status: 'ok',
+    uptimeSec: Math.floor(process.uptime()),
+  });
+});
+
+async function handleReadiness(req, res) {
+  const [postgres, redis] = await Promise.all([checkPostgres(req), checkRedis(req)]);
+  const healthy = postgres.status === 'up' && redis.status === 'up';
+  return res.status(healthy ? 200 : 503).json({
+    status: healthy ? 'ok' : 'degraded',
+    checks: { postgres, redis },
+    uptimeSec: Math.floor(process.uptime()),
+  });
+}
+
+app.get('/health/ready', handleReadiness);
+app.get('/health', handleReadiness);
+
+// ---------------------------------------------------------------------------
 // SEP-10 authentication routes
 // POST /api/auth/challenge, POST /api/auth/verify, POST /api/auth/refresh
 // ---------------------------------------------------------------------------
@@ -228,201 +287,4 @@ app.post('/api/auth/challenge', async (req, res, next) => {
       transaction: challenge.transaction,
       network_passphrase: challenge.networkPassphrase,
       home_domain: AUTH_HOME_DOMAIN,
-      web_auth_domain: AUTH_WEB_AUTH_DOMAIN,
-      expires_at: challenge.expiresAt,
-    });
-  } catch (err) {
-    return next(err);
-  }
-});
-
-app.post('/api/auth/verify', async (req, res, next) => {
-  try {
-    const { transaction, account, signature } = req.body || {};
-    if (typeof transaction !== 'string' || typeof account !== 'string' || typeof signature !== 'string') {
-      return res.status(400).json({ error: 'transaction, account and signature are required' });
-    }
-
-    let tx;
-    try {
-      tx = new Transaction(transaction, STELLAR_NETWORK_PASSPHRASE);
-    } catch (err) {
-      return res.status(401).json({ error: 'invalid challenge transaction' });
-    }
-
-    const memo = tx.memo && tx.memo.value ? tx.memo.value.toString() : '';
-    const nonce = memo;
-    if (!nonce) {
-      return res.status(401).json({ error: 'missing challenge nonce' });
-    }
-
-    const redis = getRedis(req);
-    if (redis) {
-      const stored = await redis.get(challengeKey(nonce));
-      if (!stored) {
-        return res.status(401).json({ error: 'challenge expired or already used' });
-      }
-      const parsed = JSON.parse(stored);
-      if (parsed.account !== account) {
-        return res.status(401).json({ error: 'challenge account mismatch' });
-      }
-      // Single-use: delete before verifying so replay always fails.
-      await redis.del(challengeKey(nonce));
-    }
-
-    if (!verifyChallengeSignature(transaction, account, signature)) {
-      return res.status(401).json({ error: 'invalid signature' });
-    }
-
-    const tokens = issueTokens(account);
-    if (redis) {
-      await redis.set(refreshKey(tokens.refreshToken), account, 'EX', REFRESH_TOKEN_TTL_SECONDS);
-    }
-    return res.json(tokens);
-  } catch (err) {
-    return next(err);
-  }
-});
-
-app.post('/api/auth/refresh', async (req, res, next) => {
-  try {
-    const { refreshToken } = req.body || {};
-    if (typeof refreshToken !== 'string' || !refreshToken) {
-      return res.status(400).json({ error: 'refreshToken is required' });
-    }
-
-    const redis = getRedis(req);
-    if (!redis) {
-      return res.status(503).json({ error: 'Token store unavailable' });
-    }
-
-    const revoked = await redis.get(revokedRefreshKey(refreshToken));
-    if (revoked) {
-      return res.status(401).json({ error: 'refresh token revoked' });
-    }
-
-    const account = await redis.get(refreshKey(refreshToken));
-    if (!account) {
-      return res.status(401).json({ error: 'invalid refresh token' });
-    }
-
-    // Rotate: revoke the presented token and issue a fresh pair.
-    await redis.del(refreshKey(refreshToken));
-    await redis.set(revokedRefreshKey(refreshToken), '1', 'EX', REFRESH_TOKEN_TTL_SECONDS);
-
-    const tokens = issueTokens(account);
-    await redis.set(refreshKey(tokens.refreshToken), account, 'EX', REFRESH_TOKEN_TTL_SECONDS);
-    return res.json(tokens);
-  } catch (err) {
-    return next(err);
-  }
-});
-
-// Audit log querying API for security auditors.
-// Reads from the immutable `audit_logs` table (see migration 0011).
-// Supports filtering by actor, action, entity_type, entity_id and time range.
-const AUDIT_LOG_MAX_LIMIT = 200;
-const AUDIT_LOG_DEFAULT_LIMIT = 50;
-
-function parseAuditLogFilters(query) {
-  const filters = {};
-  const where = [];
-  const params = [];
-
-  const addEq = (column, value) => {
-    if (value === undefined || value === null || value === '') return;
-    params.push(value);
-    where.push(`${column} = $${params.length}`);
-  };
-
-  addEq('actor', query.actor);
-  addEq('action', query.action);
-  addEq('entity_type', query.entity_type);
-  addEq('entity_id', query.entity_id);
-
-  if (query.from) {
-    params.push(query.from);
-    where.push(`created_at >= $${params.length}`);
-  }
-  if (query.to) {
-    params.push(query.to);
-    where.push(`created_at <= $${params.length}`);
-  }
-
-  let limit = parseInt(query.limit, 10);
-  if (!Number.isFinite(limit) || limit <= 0) limit = AUDIT_LOG_DEFAULT_LIMIT;
-  if (limit > AUDIT_LOG_MAX_LIMIT) limit = AUDIT_LOG_MAX_LIMIT;
-
-  let offset = parseInt(query.offset, 10);
-  if (!Number.isFinite(offset) || offset < 0) offset = 0;
-
-  filters.where = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  filters.params = params;
-  filters.limit = limit;
-  filters.offset = offset;
-  return filters;
-}
-
-app.get('/api/audit-logs', async (req, res, next) => {
-  try {
-    const db = req.app.get('db');
-    if (!db) {
-      return res.status(503).json({ error: 'Database unavailable' });
-    }
-
-    const { where, params, limit, offset } = parseAuditLogFilters(req.query);
-    const listParams = params.concat([limit, offset]);
-    const sql = `
-      SELECT id, actor, action, entity_type, entity_id, ip_address, metadata, created_at
-      FROM audit_logs
-      ${where}
-      ORDER BY created_at DESC, id DESC
-      LIMIT $${listParams.length - 1} OFFSET $${listParams.length}
-    `;
-
-    const { rows } = await db.query(sql, listParams);
-    return res.json({ data: rows, limit, offset });
-  } catch (err) {
-    return next(err);
-  }
-});
-
-app.get('/api/audit-logs/:id', async (req, res, next) => {
-  try {
-    const db = req.app.get('db');
-    if (!db) {
-      return res.status(503).json({ error: 'Database unavailable' });
-    }
-
-    const { rows } = await db.query(
-      `SELECT id, actor, action, entity_type, entity_id, ip_address, metadata, created_at
-       FROM audit_logs WHERE id = $1`,
-      [req.params.id]
-    );
-
-    if (rows.length === 0) {
-      return res.status(404).json({ error: 'Audit log entry not found' });
-    }
-    return res.json({ data: rows[0] });
-  } catch (err) {
-    return next(err);
-  }
-});
-
-// ---------------------------------------------------------------------------
-// SSE live market updates (GET /api/markets/:id/live)
-// Bridges Redis Pub/Sub messages published by backend/src/indexer/redis-publish.ts
-// on channel `stellar:ws:market:<marketId>` to EventSource clients.
-// ---------------------------------------------------------------------------
-const SSE_HEARTBEAT_INTERVAL_MS = 25000;
-const SSE_MAX_CONNECTIONS_PER_IP = 5;
-const SSE_REPLAY_BUFFER_SIZE = 50;
-
-function wsMarketChannelFor(marketId) {
-  return `stellar:ws:market:${marketId}`;
-}
-
-// Shared multiplexer state: one Redis subscription per market channel, fanned
-// out to all connected SSE clients for that market.
-
-/* … truncated 4213 chars — edit only what you need near the top … */
+      web_auth_

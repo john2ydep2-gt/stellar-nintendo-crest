@@ -206,7 +206,74 @@ app.use(
 
 app.use(express.json());
 
-app.use(rateLimitMiddleware);
+// Health probes are exempt from rate limiting so orchestrators can poll them
+// without consuming client quota or being throttled during incidents.
+const HEALTH_PATHS = new Set(['/health', '/health/live', '/health/ready']);
+
+app.use((req, res, next) => {
+  if (HEALTH_PATHS.has(req.path)) {
+    return next();
+  }
+  return rateLimitMiddleware(req, res, next);
+});
+
+const HEALTH_CHECK_TIMEOUT_MS = 2000;
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function checkPostgres() {
+  const pool = app.locals.pgPool || global.__pgPool;
+  if (!pool || typeof pool.query !== 'function') {
+    return { status: 'degraded', error: 'PostgreSQL pool not configured' };
+  }
+  try {
+    await withTimeout(pool.query('SELECT 1'), HEALTH_CHECK_TIMEOUT_MS, 'postgres');
+    return { status: 'ok' };
+  } catch (err) {
+    return { status: 'degraded', error: err.message };
+  }
+}
+
+async function checkRedis() {
+  if (!redisClient) {
+    return { status: 'degraded', error: 'Redis client not configured' };
+  }
+  if (!redisClient.isOpen) {
+    return { status: 'degraded', error: 'Redis client not connected' };
+  }
+  try {
+    await withTimeout(redisClient.ping(), HEALTH_CHECK_TIMEOUT_MS, 'redis');
+    return { status: 'ok' };
+  } catch (err) {
+    return { status: 'degraded', error: err.message };
+  }
+}
+
+app.get('/health/live', (req, res) => {
+  res.status(200).json({
+    status: 'ok',
+    uptimeSec: Math.floor(process.uptime()),
+  });
+});
+
+async function handleReadiness(req, res) {
+  const [postgres, redis] = await Promise.all([checkPostgres(), checkRedis()]);
+  const healthy = postgres.status === 'ok' && redis.status === 'ok';
+  res.status(healthy ? 200 : 503).json({
+    status: healthy ? 'ok' : 'degraded',
+    checks: { postgres, redis },
+    uptimeSec: Math.floor(process.uptime()),
+  });
+}
+
+app.get('/health/ready', handleReadiness);
+app.get('/health', handleReadiness);
 
 const MARKET_CATEGORIES = ['crypto', 'sports', 'tech', 'politics'];
 const MARKET_STATUSES = ['active', 'resolved', 'closed'];
@@ -252,169 +319,6 @@ function buildMarketSearchQuery({ q, category, status }) {
     : 'ORDER BY created_at DESC';
 
   return {
-    text: `SELECT id, question, description, category, status, created_at FROM markets ${where} ${orderBy}`,
-    params,
-  };
-}
+    text: `SELECT id, question, description, category, status,
 
-function searchMarketsInMemory({ q, category, status }) {
-  const term = q ? q.toLowerCase() : null;
-  const results = markets.filter((market) => {
-    if (category && market.category !== category) return false;
-    if (status && market.status !== status) return false;
-    if (term) {
-      const haystack = `${market.question} ${market.description}`.toLowerCase();
-      if (!haystack.includes(term)) return false;
-    }
-    return true;
-  });
-
-  if (term) {
-    results.sort((a, b) => {
-      const aScore = `${a.question} ${a.description}`.toLowerCase().split(term).length;
-      const bScore = `${b.question} ${b.description}`.toLowerCase().split(term).length;
-      return bScore - aScore;
-    });
-  }
-
-  return results;
-}
-
-// ---------------------------------------------------------------------------
-// SSE live market updates (GET /api/markets/:id/live)
-// ---------------------------------------------------------------------------
-
-const SSE_HEARTBEAT_MS = 25 * 1000;
-const SSE_MAX_CONNECTIONS_PER_IP = Number(process.env.SSE_MAX_CONNECTIONS_PER_IP || 5);
-
-function wsMarketChannelFor(marketId) {
-  return `stellar:ws:market:${marketId}`;
-}
-
-// channel -> Set<{ res, ip }>
-const sseListeners = new Map();
-// ip -> number of active SSE connections
-const sseConnectionsByIp = new Map();
-
-function sseSend(res, payload, eventId) {
-  if (res.writableEnded) return;
-  if (eventId !== undefined && eventId !== null) {
-    res.write(`id: ${eventId}\n`);
-  }
-  res.write(`data: ${payload}\n\n`);
-}
-
-function handleRedisMessage(channel, message) {
-  const listeners = sseListeners.get(channel);
-  if (!listeners || listeners.size === 0) return;
-
-  let eventId;
-  let payload = message;
-  try {
-    const parsed = JSON.parse(message);
-    if (parsed && typeof parsed === 'object') {
-      eventId = parsed.eventId || parsed.id || parsed.ledger || parsed.timestamp;
-      const body = { bets: parsed.bets, pools: parsed.pools, odds: parsed.odds };
-      payload = JSON.stringify(body);
-    }
-  } catch (_err) {
-    // Forward raw message if it is not JSON.
-  }
-
-  for (const listener of listeners) {
-    try {
-      sseSend(listener.res, payload, eventId);
-    } catch (err) {
-      console.error('SSE write failed:', err.message);
-    }
-  }
-}
-
-if (redisSubscriber) {
-  redisSubscriber.on('message', handleRedisMessage);
-}
-
-async function subscribeChannel(channel) {
-  if (!redisSubscriber || !redisSubscriber.isOpen) return;
-  try {
-    await redisSubscriber.subscribe(channel, handleRedisMessage);
-  } catch (err) {
-    console.error(`SSE subscribe failed for ${channel}:`, err.message);
-  }
-}
-
-async function unsubscribeChannel(channel) {
-  if (!redisSubscriber || !redisSubscriber.isOpen) return;
-  try {
-    await redisSubscriber.unsubscribe(channel);
-  } catch (err) {
-    console.error(`SSE unsubscribe failed for ${channel}:`, err.message);
-  }
-}
-
-app.get('/api/markets/:id/live', async (req, res) => {
-  const marketId = req.params.id;
-  const ip = getClientIp(req);
-
-  const currentCount = sseConnectionsByIp.get(ip) || 0;
-  if (currentCount >= SSE_MAX_CONNECTIONS_PER_IP) {
-    return res.status(429).json({
-      error: 'Too Many Requests',
-      message: 'Too many live connections from this IP.',
-    });
-  }
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders?.();
-
-  const channel = wsMarketChannelFor(marketId);
-  const listener = { res, ip };
-
-  let listeners = sseListeners.get(channel);
-  if (!listeners) {
-    listeners = new Set();
-    sseListeners.set(channel, listeners);
-  }
-  const wasEmpty = listeners.size === 0;
-  listeners.add(listener);
-  sseConnectionsByIp.set(ip, currentCount + 1);
-
-  if (wasEmpty) {
-    await subscribeChannel(channel);
-  }
-
-  // Initial comment so clients know the stream is open.
-  res.write(': connected\n\n');
-
-  const heartbeat = setInterval(() => {
-    if (!res.writableEnded) {
-      res.write(': heartbeat\n\n');
-    }
-  }, SSE_HEARTBEAT_MS);
-
-  const cleanup = () => {
-    clearInterval(heartbeat);
-    const set = sseListeners.get(channel);
-    if (set) {
-      set.delete(listener);
-      if (set.size === 0) {
-        sseListeners.delete(channel);
-        unsubscribeChannel(channel);
-      }
-    }
-    const count = sseConnectionsByIp.get(ip) || 0;
-    if (count <= 1) {
-      sseConnectionsByIp.delete(ip);
-    } else {
-      sseConnectionsByIp.set(ip, count - 1);
-    }
-  };
-
-  req.on('close', cleanup);
-  res.on('close', cleanup);
-});
-
-/* … truncated 7540 chars — edit only what you need near the top … */
+/* … truncated 4699 chars — edit only what you need near the top … */
