@@ -2,7 +2,6 @@ const crypto = require('crypto');
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
-const crypto = require('crypto');
 const { Keypair, Networks, TransactionBuilder, Transaction, Operation, Account, BASE_FEE } = require('@stellar/stellar-sdk');
 
 const app = express();
@@ -217,6 +216,164 @@ app.get('/api/audit-logs/:id', async (req, res, next) => {
   } catch (err) {
     return next(err);
   }
+});
+
+// ---------------------------------------------------------------------------
+// SSE live market updates (GET /api/markets/:id/live)
+// Bridges Redis Pub/Sub messages published by backend/src/indexer/redis-publish.ts
+// on channel `stellar:ws:market:<marketId>` to EventSource clients.
+// ---------------------------------------------------------------------------
+const SSE_HEARTBEAT_INTERVAL_MS = 25000;
+const SSE_MAX_CONNECTIONS_PER_IP = 5;
+const SSE_REPLAY_BUFFER_SIZE = 50;
+
+function wsMarketChannelFor(marketId) {
+  return `stellar:ws:market:${marketId}`;
+}
+
+// Shared multiplexer state: one Redis subscription per market channel, fanned
+// out to all connected SSE clients for that market.
+const sseMarkets = new Map(); // marketId -> { listeners: Set, replay: Array, unsubscribe }
+const sseConnectionsByIp = new Map(); // ip -> count
+
+function getClientIp(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.length > 0) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+function acquireMarketSubscription(marketId, redisSubscriber) {
+  let entry = sseMarkets.get(marketId);
+  if (entry) {
+    return entry;
+  }
+
+  const channel = wsMarketChannelFor(marketId);
+  const listeners = new Set();
+  const replay = [];
+
+  const onMessage = (receivedChannel, rawMessage) => {
+    if (receivedChannel !== channel) return;
+    let payload;
+    try {
+      payload = JSON.parse(rawMessage.toString());
+    } catch (err) {
+      return;
+    }
+
+    const frame = {
+      bets: payload.bets,
+      pools: payload.pools,
+      odds: payload.odds,
+    };
+    const eventId = payload.eventId || payload.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const serialized = JSON.stringify(frame);
+
+    replay.push({ id: eventId, data: serialized });
+    if (replay.length > SSE_REPLAY_BUFFER_SIZE) {
+      replay.shift();
+    }
+
+    for (const listener of listeners) {
+      try {
+        listener(eventId, serialized);
+      } catch (err) {
+        // Ignore individual listener failures; cleanup happens on close.
+      }
+    }
+  };
+
+  if (redisSubscriber && typeof redisSubscriber.subscribe === 'function') {
+    redisSubscriber.subscribe(channel).catch(() => {});
+    if (typeof redisSubscriber.on === 'function') {
+      redisSubscriber.on('message', onMessage);
+    }
+  }
+
+  entry = {
+    listeners,
+    replay,
+    unsubscribe: () => {
+      if (redisSubscriber && typeof redisSubscriber.unsubscribe === 'function') {
+        redisSubscriber.unsubscribe(channel).catch(() => {});
+      }
+      if (redisSubscriber && typeof redisSubscriber.removeListener === 'function') {
+        redisSubscriber.removeListener('message', onMessage);
+      }
+    },
+  };
+
+  sseMarkets.set(marketId, entry);
+  return entry;
+}
+
+function releaseMarketSubscription(marketId) {
+  const entry = sseMarkets.get(marketId);
+  if (!entry) return;
+  if (entry.listeners.size === 0) {
+    entry.unsubscribe();
+    sseMarkets.delete(marketId);
+  }
+}
+
+app.get('/api/markets/:id/live', (req, res) => {
+  const marketId = req.params.id;
+  const ip = getClientIp(req);
+  const currentCount = sseConnectionsByIp.get(ip) || 0;
+
+  if (currentCount >= SSE_MAX_CONNECTIONS_PER_IP) {
+    return res.status(429).json({ error: 'Too many live connections from this IP' });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
+
+  sseConnectionsByIp.set(ip, currentCount + 1);
+
+  const redisSubscriber = req.app.get('redisSubscriber');
+  const entry = acquireMarketSubscription(marketId, redisSubscriber);
+
+  const listener = (eventId, serialized) => {
+    res.write(`id: ${eventId}\ndata: ${serialized}\n\n`);
+  };
+  entry.listeners.add(listener);
+
+  // Replay buffered events so reconnecting clients catch up.
+  const lastEventId = req.headers['last-event-id'];
+  if (lastEventId) {
+    const idx = entry.replay.findIndex((item) => item.id === lastEventId);
+    const toReplay = idx >= 0 ? entry.replay.slice(idx + 1) : entry.replay;
+    for (const item of toReplay) {
+      res.write(`id: ${item.id}\ndata: ${item.data}\n\n`);
+    }
+  }
+
+  const heartbeat = setInterval(() => {
+    res.write(': heartbeat\n\n');
+  }, SSE_HEARTBEAT_INTERVAL_MS);
+
+  const cleanup = () => {
+    clearInterval(heartbeat);
+    entry.listeners.delete(listener);
+    releaseMarketSubscription(marketId);
+
+    const remaining = (sseConnectionsByIp.get(ip) || 1) - 1;
+    if (remaining <= 0) {
+      sseConnectionsByIp.delete(ip);
+    } else {
+      sseConnectionsByIp.set(ip, remaining);
+    }
+  };
+
+  req.on('close', cleanup);
+  res.on('close', cleanup);
 });
 
 module.exports = app;
