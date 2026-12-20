@@ -15,6 +15,7 @@ export default function OddsBar({
 }: OddsBarProps) {
   const heightClass = size === "lg" ? "h-8" : size === "md" ? "h-5" : "h-3";
   const noBets = yesPercent === 50 && noPercent === 50;
+  const ariaLabel = `Market odds: ${yesPercent}% YES, ${noPercent}% NO`;
 
   return (
     <div className="w-full">
@@ -22,9 +23,11 @@ export default function OddsBar({
       {showLabels && (
         <div className="flex items-center justify-between mb-1.5">
           <span className="text-xs font-medium text-accent-green">
+            <span aria-hidden="true">▲ </span>
             YES {yesPercent}%
           </span>
           <span className="text-xs font-medium text-accent-red">
+            <span aria-hidden="true">▼ </span>
             NO {noPercent}%
           </span>
         </div>
@@ -32,21 +35,35 @@ export default function OddsBar({
 
       {/* Bar */}
       <div
+        role="img"
+        aria-label={ariaLabel}
         className={`w-full ${heightClass} rounded-full overflow-hidden flex ${
           noBets ? "bg-slate-700" : "bg-surface-hover"
         }`}
       >
         <div
+          aria-hidden="true"
           className={`transition-all duration-300 ease-in-out ${
             noBets ? "bg-slate-600" : "bg-accent-green"
           } ${size === "lg" ? "rounded-l-full" : ""}`}
-          style={{ width: `${yesPercent}%` }}
+          style={{
+            width: `${yesPercent}%`,
+            backgroundImage: noBets
+              ? undefined
+              : "repeating-linear-gradient(45deg, rgba(255,255,255,0.35) 0, rgba(255,255,255,0.35) 2px, transparent 2px, transparent 6px)",
+          }}
         />
         <div
+          aria-hidden="true"
           className={`transition-all duration-300 ease-in-out ${
             noBets ? "bg-slate-600" : "bg-accent-red"
           } ${size === "lg" ? "rounded-r-full" : ""}`}
-          style={{ width: `${noPercent}%` }}
+          style={{
+            width: `${noPercent}%`,
+            backgroundImage: noBets
+              ? undefined
+              : "repeating-linear-gradient(-45deg, rgba(255,255,255,0.35) 0, rgba(255,255,255,0.35) 2px, transparent 2px, transparent 6px)",
+          }}
         />
       </div>
     </div>
