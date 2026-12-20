@@ -70,6 +70,7 @@ export function useBet(): UseBetResult {
       setResult(null);
       setSimulationWarning(null);
       setEstimatedFeeXLM(null);
+      setOptimisticBet(null);
       setStage("simulating");
 
       const optimisticId = `optimistic-${marketId}-${Date.now()}`;
@@ -98,19 +99,23 @@ export function useBet(): UseBetResult {
           return true;
         };
 
-        // Optimistically render the bet as soon as the user signs, so the
-        // betting history and odds preview update instantly instead of waiting
-        // for ledger consensus.
-        setOptimisticBet({
-          id: optimisticId,
-          marketId,
-          isYes,
-          amount,
-          status: "pending",
-          createdAt: Date.now(),
-        });
+        // Advance to signing only after simulation succeeds; the optimistic bet
+        // is created once the user actually signs (entering "submitting").
+        const onSigning = () => {
+          setStage("signing");
+        };
 
-        setStage("signing");
+        const onSubmitting = () => {
+          setOptimisticBet({
+            id: optimisticId,
+            marketId,
+            isYes,
+            amount,
+            status: "pending",
+            createdAt: Date.now(),
+          });
+          setStage("submitting");
+        };
 
         const txResult = await placeBet(
           publicKey,
@@ -119,10 +124,10 @@ export function useBet(): UseBetResult {
           amount,
           signTransaction,
           minAcceptableOdds,
-          onSimulated
+          onSimulated,
+          onSigning,
+          onSubmitting
         );
-
-        setStage("submitting");
 
         if (txResult.success) {
           setStage("confirmed");
