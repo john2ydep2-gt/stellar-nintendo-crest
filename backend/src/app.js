@@ -2,7 +2,6 @@ const crypto = require('crypto');
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
-const crypto = require('crypto');
 const { Keypair, Networks, TransactionBuilder, Transaction, Operation, Account, BASE_FEE } = require('@stellar/stellar-sdk');
 
 const app = express();
@@ -126,7 +125,10 @@ app.use(
   })
 );
 
-app.use(express.json());
+// Capture the raw request body for HMAC-verified oracle webhooks before JSON parsing.
+app.use('/api/oracle/webhook', express.raw({ type: '*/*', limit: '100kb' }));
+
+app.use(express.json({ limit: '100kb' }));
 
 // Audit log querying API for security auditors.
 // Reads from the immutable `audit_logs` table (see migration 0011).
@@ -217,6 +219,43 @@ app.get('/api/audit-logs/:id', async (req, res, next) => {
   } catch (err) {
     return next(err);
   }
+});
+
+// Centralized error handler returning standardized JSON envelopes.
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  const requestId = req.id || req.headers['x-request-id'] || crypto.randomUUID();
+  let status = 500;
+  let code = 'INTERNAL_ERROR';
+  let message = 'Internal server error';
+
+  if (err && err.type === 'entity.too.large') {
+    status = 413;
+    code = 'PAYLOAD_TOO_LARGE';
+    message = 'Request payload exceeds the 100kb limit';
+  } else if (err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError)) {
+    status = 400;
+    code = 'INVALID_JSON';
+    message = 'Malformed JSON request body';
+  } else if (err && err.message === 'Not allowed by CORS') {
+    status = 403;
+    code = 'CORS_FORBIDDEN';
+    message = 'Origin not allowed by CORS policy';
+  } else if (err && Number.isInteger(err.status) && err.status >= 400 && err.status < 500) {
+    status = err.status;
+    code = err.code || 'BAD_REQUEST';
+    message = err.message || 'Bad request';
+  }
+
+  if (status >= 500 && process.env.NODE_ENV !== 'production' && err && err.message) {
+    message = err.message;
+  }
+
+  if (res.headersSent) {
+    return next(err);
+  }
+
+  return res.status(status).json({ error: { code, message, requestId } });
 });
 
 module.exports = app;
