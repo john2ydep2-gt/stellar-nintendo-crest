@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useCallback } from "react";
+import React, { useState, useCallback, useMemo } from "react";
 import { useWallet } from "@/hooks/useWallet";
 import { useToast } from "@/hooks/useToast";
 import { createMarket } from "@/services/market";
@@ -20,6 +20,19 @@ const DURATION_PRESETS = [
   { label: "30 Days", seconds: 2592000 },
 ];
 
+const MAX_TITLE_LEN = 160;
+const MIN_DURATION_HOURS = 1;
+const MAX_DURATION_HOURS = 8760;
+
+function isValidEvidenceUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export default function CreateMarketForm() {
   const { publicKey, signTransaction } = useWallet();
   const { showToast } = useToast();
@@ -33,12 +46,41 @@ export default function CreateMarketForm() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
 
+  const customDurationError = useMemo(() => {
+    if (!useCustom) return null;
+    const trimmed = customDuration.trim();
+    if (!trimmed) return "Enter a duration in hours";
+    if (!/^\d+$/.test(trimmed)) return "Duration must be a whole number of hours";
+    const hours = Number(trimmed);
+    if (!Number.isFinite(hours) || hours < MIN_DURATION_HOURS || hours > MAX_DURATION_HOURS) {
+      return `Duration must be between ${MIN_DURATION_HOURS} and ${MAX_DURATION_HOURS} hours`;
+    }
+    return null;
+  }, [useCustom, customDuration]);
+
+  const imageUrlError = useMemo(() => {
+    const trimmed = imageUrl.trim();
+    if (!trimmed) return null;
+    if (!isValidEvidenceUrl(trimmed)) return "Image URL must be a valid https:// URL";
+    return null;
+  }, [imageUrl]);
+
   const effectiveDuration = useCustom
-    ? parseInt(customDuration, 10) * 3600
+    ? customDurationError
+      ? 0
+      : Number(customDuration.trim()) * 3600
     : durationSecs;
 
   const handleSubmit = useCallback(async () => {
     if (!publicKey || !question.trim()) return;
+    if (customDurationError) {
+      setError(customDurationError);
+      return;
+    }
+    if (imageUrlError) {
+      setError(imageUrlError);
+      return;
+    }
     if (!effectiveDuration || effectiveDuration <= 0) {
       setError("Duration must be positive");
       return;
@@ -76,9 +118,10 @@ export default function CreateMarketForm() {
       setStage("failed");
       setError(err instanceof Error ? err.message : "Unknown error");
     }
-  }, [publicKey, question, imageUrl, category, effectiveDuration, signTransaction]);
+  }, [publicKey, question, imageUrl, category, effectiveDuration, signTransaction, customDurationError, imageUrlError]);
 
   const isSubmitting = stage !== "idle" && stage !== "confirmed" && stage !== "failed";
+  const hasValidationError = Boolean(customDurationError || imageUrlError);
 
   return (
     <div className="card">
@@ -99,11 +142,11 @@ export default function CreateMarketForm() {
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
             rows={3}
-            maxLength={200}
+            maxLength={MAX_TITLE_LEN}
             className="w-full px-4 py-3 rounded-xl bg-surface-hover border border-surface-border text-white text-sm resize-none focus:outline-none focus:ring-2 focus:ring-primary-500/50"
           />
           <span className="text-xs text-slate-600 mt-1 block text-right">
-            {question.length}/200
+            {question.length}/{MAX_TITLE_LEN}
           </span>
         </div>
 
@@ -143,6 +186,9 @@ export default function CreateMarketForm() {
             onChange={(e) => setImageUrl(e.target.value)}
             className="w-full px-4 py-2.5 rounded-xl bg-surface-hover border border-surface-border text-white text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/50"
           />
+          {imageUrlError && (
+            <p className="text-xs text-accent-red mt-1">{imageUrlError}</p>
+          )}
         </div>
 
         {/* Duration */}
@@ -182,16 +228,22 @@ export default function CreateMarketForm() {
           </div>
 
           {useCustom && (
-            <div className="flex items-center gap-2">
-              <input
-                type="number"
-                placeholder="24"
-                value={customDuration}
-                onChange={(e) => setCustomDuration(e.target.value)}
-                min={1}
-                className="w-24 px-3 py-2 rounded-xl bg-surface-hover border border-surface-border text-white text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/50"
-              />
-              <span className="text-sm text-slate-500">hours</span>
+            <div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  placeholder="24"
+                  value={customDuration}
+                  onChange={(e) => setCustomDuration(e.target.value)}
+                  min={MIN_DURATION_HOURS}
+                  max={MAX_DURATION_HOURS}
+                  className="w-24 px-3 py-2 rounded-xl bg-surface-hover border border-surface-border text-white text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/50"
+                />
+                <span className="text-sm text-slate-500">hours</span>
+              </div>
+              {customDurationError && (
+                <p className="text-xs text-accent-red mt-1">{customDurationError}</p>
+              )}
             </div>
           )}
         </div>
@@ -204,7 +256,7 @@ export default function CreateMarketForm() {
 
         <button
           onClick={handleSubmit}
-          disabled={isSubmitting || !question.trim() || !publicKey}
+          disabled={isSubmitting || !question.trim() || !publicKey || hasValidationError}
           className="btn-primary w-full flex items-center justify-center gap-2 disabled:opacity-50"
         >
           {isSubmitting ? <Spinner size="sm" /> : <FiPlusCircle className="w-4 h-4" />}
