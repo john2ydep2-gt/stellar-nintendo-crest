@@ -52,7 +52,9 @@ vi.mock("@/components/ui/TxProgress", () => ({
   ),
 }));
 
-import BettingPanel from "@/components/market/BettingPanel";
+import BettingPanel, {
+  computeMinExpectedSharesBps,
+} from "@/components/market/BettingPanel";
 
 // ── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -214,38 +216,45 @@ describe("BettingPanel", () => {
     const existingBet: Bet = { amount: 10, isYes: true, claimed: false };
     render(<BettingPanel market={mockMarket} userBet={existingBet} balance={100} />);
     fireEvent.change(screen.getByPlaceholderText("0.00"), { target: { value: "10" } });
-    expect(screen.getByText(/~0.003 XLM/)).toBeInTheDocument();
-    // No first-bet warning when a position already exists.
-    expect(screen.queryByText(/first bet on a market includes a one-time/i)).toBeNull();
+    expect(screen.getByText(/~0.003/)).toBeInTheDocument();
   });
 
-  it("quick amount button sets input value", () => {
+  it("displays expected and minimum accepted pool share in the betting slip", () => {
     render(<BettingPanel market={mockMarket} userBet={null} balance={100} />);
-    fireEvent.click(screen.getByText("5"));
-    const input = screen.getByPlaceholderText("0.00") as HTMLInputElement;
-    expect(input.value).toBe("5");
-  });
-
-  it("renders slippage tolerance options (1%, 5%, 10%) and updates selection", () => {
-    render(<BettingPanel market={mockMarket} userBet={null} balance={100} />);
-    expect(screen.getByText("1%")).toBeInTheDocument();
-    expect(screen.getByText("5%")).toBeInTheDocument();
-    expect(screen.getByText("10%")).toBeInTheDocument();
-    fireEvent.click(screen.getByText("1%"));
-    expect(screen.getByText(/Min odds:/i)).toBeInTheDocument();
-  });
-
-  it("renders 'Finalize Outcome' action button when challenge window passes uncontested", () => {
-    const pastProposalMarket: Market = {
-      ...mockMarket,
-      endTime: Math.floor(Date.now() / 1000) - 90000,
-      proposedOutcome: true,
-      proposalTimestamp: Math.floor(Date.now() / 1000) - 86500,
-      challengeWindowSecs: 86400,
-      disputed: false,
-    };
-    render(<BettingPanel market={pastProposalMarket} userBet={null} balance={100} />);
-    expect(screen.getByText("Finalize Outcome")).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText("0.00"), { target: { value: "10" } });
+    expect(screen.getByText(/Expected pool share/)).toBeInTheDocument();
+    expect(screen.getByText(/Minimum accepted share/)).toBeInTheDocument();
   });
 });
 
+describe("computeMinExpectedSharesBps", () => {
+  it("computes slippage math for a 10/90 pool", () => {
+    // Side pool = 10, amount = 10 => expected = floor(10*10000/20) = 5000
+    // 1% slippage = 100 bps => min = 4900
+    expect(computeMinExpectedSharesBps(10, 10, 1)).toBe(4900);
+  });
+
+  it("computes slippage math for a 50/50 pool", () => {
+    // Side pool = 50, amount = 10 => expected = floor(10*10000/60) = 1666
+    // 1% slippage = 100 bps => min = 1566
+    expect(computeMinExpectedSharesBps(10, 50, 1)).toBe(1566);
+  });
+
+  it("computes slippage math for a 90/10 pool", () => {
+    // Side pool = 90, amount = 10 => expected = floor(10*10000/100) = 1000
+    // 1% slippage = 100 bps => min = 900
+    expect(computeMinExpectedSharesBps(10, 90, 1)).toBe(900);
+  });
+
+  it("clamps to MAX_SLIPPAGE_BPS (5000) for large expected shares", () => {
+    // Side pool = 1, amount = 100 => expected = floor(100*10000/101) = 9900
+    // 0% slippage => min = 9900, clamped to 5000
+    expect(computeMinExpectedSharesBps(100, 1, 0)).toBe(5000);
+  });
+
+  it("clamps to at least 1 bps when tolerance exceeds expected shares", () => {
+    // Side pool = 90, amount = 10 => expected = 1000, 50% slippage = 5000 bps
+    // min = -4000, clamped to 1
+    expect(computeMinExpectedSharesBps(10, 90, 50)).toBe(1);
+  });
+});

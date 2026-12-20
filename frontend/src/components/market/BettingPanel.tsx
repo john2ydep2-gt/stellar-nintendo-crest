@@ -21,6 +21,10 @@ import { finalizeMarket } from "@/services/market";
 const QUICK_AMOUNTS = [1, 5, 10, 50, 100];
 const SLIPPAGE_OPTIONS = [1, 5, 10] as const;
 
+// Matches MAX_SLIPPAGE_BPS in contracts/prediction_market/src/lib.rs.
+const MAX_SLIPPAGE_BPS = 5000;
+const MIN_SLIPPAGE_BPS = 1;
+
 // Stellar accounts must keep a minimum balance locked (base reserve + per-entry
 // reserve) that can never be spent, plus a little headroom for the network fee
 // on the bet transaction itself. Betting the *entire* wallet balance traps the
@@ -99,7 +103,24 @@ export default function BettingPanel({
   );
 
   const currentSidePct = side ? yesPercent : noPercent;
-  const minAcceptableOdds = Math.max(0, Math.round((currentSidePct - slippagePct) * 100));
+
+  // Mirror PredictionMarket::preview_shares_bps: the bettor's acquired share of
+  // the side pool, in basis points, is (amount * 10_000) / (sidePool + amount).
+  // The contract expects min_expected_shares (not an odds percentage), so we
+  // apply the user's slippage tolerance to this share and clamp to
+  // [1, MAX_SLIPPAGE_BPS] to avoid ContractError::InvalidSlippage.
+  const currentSidePool = side ? market.totalYes : market.totalNo;
+  const expectedSharesBps =
+    amount > 0
+      ? Math.floor((amount * 10000) / (currentSidePool + amount))
+      : 0;
+  const minExpectedSharesBps = Math.min(
+    MAX_SLIPPAGE_BPS,
+    Math.max(
+      MIN_SLIPPAGE_BPS,
+      Math.floor(expectedSharesBps * (1 - slippagePct / 100))
+    )
+  );
 
   const payout = useMemo(() => {
     const winningSide = side ? market.totalYes + netAmount : market.totalNo + netAmount;
@@ -116,7 +137,7 @@ export default function BettingPanel({
   const handleSubmit = async () => {
     if (!canSubmit) return;
     reset();
-    await submit(market.id, side, amount, minAcceptableOdds);
+    await submit(market.id, side, amount, minExpectedSharesBps);
   };
 
   const handleFinalizeOutcome = async () => {
@@ -207,212 +228,150 @@ export default function BettingPanel({
 
       {/* Amount input */}
       <div className="space-y-2">
-        <label className="text-xs text-slate-500 font-medium">Amount (XLM)</label>
+        <label className="block text-sm font-medium text-slate-300">
+          Amount (XLM)
+        </label>
         <div className="relative">
           <input
             type="number"
+            min="1"
+            step="0.01"
             value={amountStr}
             onChange={(e) => setAmountStr(e.target.value)}
-            placeholder="0.00"
-            min="1"
-            step="any"
-            disabled={!isActive || loading}
-            className="w-full px-4 py-3 rounded-xl bg-surface border border-surface-border text-slate-100 text-lg font-medium placeholder-slate-600 focus:outline-none focus:border-primary-600/50 focus:ring-1 focus:ring-primary-600/25 transition-all disabled:opacity-50"
+            placeholder="Enter amount"
+            className="input-field pr-20"
           />
-        </div>
-
-        {/* Quick amount buttons */}
-        <div className="flex items-center gap-2">
-          {QUICK_AMOUNTS.map((qa) => (
-            <button
-              key={qa}
-              onClick={() => setAmountStr(qa.toString())}
-              disabled={!isActive || loading}
-              className="flex-1 py-1.5 rounded-lg text-xs font-medium bg-surface-card border border-surface-border text-slate-400 hover:text-white hover:border-primary-600/50 transition-colors disabled:opacity-50"
-            >
-              {qa}
-            </button>
-          ))}
           <button
+            type="button"
             onClick={handleSetMax}
-            disabled={!isActive || loading || spendable <= 0}
-            className="flex-1 py-1.5 rounded-lg text-xs font-medium bg-primary-600/15 border border-primary-600/30 text-primary-400 hover:bg-primary-600/25 transition-colors disabled:opacity-50"
+            className="absolute right-2 top-1/2 -translate-y-1/2 px-3 py-1 text-xs font-semibold rounded-lg bg-primary-600/20 text-primary-400 hover:bg-primary-600/30 transition-colors"
           >
             MAX
           </button>
         </div>
-
-        {/* Wallet balance */}
-        <p className="text-xs text-slate-600">
-          Balance: {balance.toFixed(2)} XLM
-          <span className="text-slate-700">
-            {" "}· {spendable.toFixed(2)} bettable
-          </span>
-        </p>
-
-        {/* Slippage tolerance selector */}
-        <div className="space-y-1.5 pt-1">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Slippage tolerance</span>
-            <span>Min odds: {(minAcceptableOdds / 100).toFixed(0)}%</span>
-          </div>
-          <div className="flex items-center gap-2">
-            {SLIPPAGE_OPTIONS.map((pct) => (
-              <button
-                key={pct}
-                type="button"
-                onClick={() => setSlippagePct(pct)}
-                disabled={!isActive || loading}
-                className={`flex-1 py-1 rounded-lg text-xs font-medium border transition-colors disabled:opacity-50 ${
-                  slippagePct === pct
-                    ? "bg-primary-600/20 border-primary-600 text-primary-400"
-                    : "bg-surface-card border-surface-border text-slate-400 hover:text-white"
-                }`}
-              >
-                {pct}%
-              </button>
-            ))}
-          </div>
+        <div className="flex gap-2">
+          {QUICK_AMOUNTS.map((q) => (
+            <button
+              key={q}
+              type="button"
+              onClick={() => setAmountStr(q.toString())}
+              className="flex-1 py-1.5 text-xs font-medium rounded-lg bg-surface-card border border-surface-border text-slate-400 hover:border-primary-600/50 hover:text-primary-400 transition-colors"
+            >
+              {q}
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* Payout calculator */}
+      {/* Slippage tolerance */}
+      <div className="space-y-2">
+        <label className="block text-sm font-medium text-slate-300">
+          Slippage Tolerance
+        </label>
+        <div className="flex gap-2">
+          {SLIPPAGE_OPTIONS.map((opt) => (
+            <button
+              key={opt}
+              type="button"
+              onClick={() => setSlippagePct(opt)}
+              className={`flex-1 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                slippagePct === opt
+                  ? "bg-primary-600/20 border-primary-600/50 text-primary-400"
+                  : "bg-surface-card border-surface-border text-slate-400 hover:border-primary-600/50"
+              }`}
+            >
+              {opt}%
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Betting slip preview */}
       {amount > 0 && (
-        <div className="space-y-2 px-4 py-3 rounded-xl bg-surface/60 border border-surface-border">
-          <div className="flex items-center justify-between text-sm">
-            <span className="text-slate-500">
-              Platform fee ({TOTAL_FEE_BPS / 100}%)
+        <div className="px-4 py-3 rounded-xl bg-surface-card border border-surface-border space-y-1.5 text-sm">
+          <div className="flex justify-between text-slate-400">
+            <span>Expected pool share</span>
+            <span className="text-slate-200">
+              {(expectedSharesBps / 100).toFixed(2)}%
             </span>
-            <span className="text-slate-400">{feeAmount.toFixed(2)} XLM</span>
           </div>
-          <div className="flex items-center justify-between text-sm">
-            <span className="text-slate-500">You bet (net)</span>
-            <span className="text-slate-300 font-medium">{netAmount.toFixed(2)} XLM</span>
+          <div className="flex justify-between text-slate-400">
+            <span>Min accepted share</span>
+            <span className="text-slate-200">
+              {(minExpectedSharesBps / 100).toFixed(2)}%
+            </span>
           </div>
-          <div className="flex items-center justify-between text-sm">
-            <span className="text-slate-500">If you win</span>
+          <div className="flex justify-between text-slate-400">
+            <span>Potential payout</span>
             <span className="text-accent-green font-medium">
-              {payout.toFixed(2)} XLM (+{profitPercent}%)
+              {payout.toFixed(2)} XLM
             </span>
           </div>
-          <div className="border-t border-surface-border my-1" />
-          <div className="flex items-center justify-between text-xs text-slate-600">
-            <span>Network fee</span>
-            <span>
-              {estimatedFeeXLM
-                ? `~${estimatedFeeXLM} XLM (simulated)`
-                : hasExistingBet
-                  ? "~0.003 XLM"
-                  : "~0.14 XLM first bet"}
+          <div className="flex justify-between text-slate-400">
+            <span>Profit</span>
+            <span className={profit >= 0 ? "text-accent-green" : "text-accent-red"}>
+              {profit >= 0 ? "+" : ""}
+              {profit.toFixed(2)} XLM ({profitPercent}%)
             </span>
-          </div>
-          {!hasExistingBet && !estimatedFeeXLM && (
-            <p className="text-[11px] leading-snug text-slate-600">
-              Your first bet on a market includes a one-time on-chain storage fee
-              (~0.14 XLM, paid to the Stellar network). Every bet after that on
-              this market is near-free (~0.003 XLM).
-            </p>
-          )}
-          <div className="text-xs text-slate-500">
-            Win: {WIN_POINTS} pts + {WIN_TOKENS} IPRED &nbsp;|&nbsp; Lose: {LOSE_POINTS} pts + {LOSE_TOKENS} IPRED
           </div>
         </div>
       )}
 
-      {/* Validation messages */}
-      {amountStr && !isMinValid && (
-        <div className="flex items-center gap-2 text-xs text-accent-red">
-          <FiAlertCircle className="w-3.5 h-3.5 shrink-0" />
-          Minimum bet is 1 XLM
+      {/* Validation errors */}
+      {amount > 0 && !isMinValid && (
+        <div className="flex items-center gap-2 text-sm text-accent-red">
+          <FiAlertCircle className="w-4 h-4" />
+          <span>Minimum bet is 1 XLM</span>
         </div>
       )}
-      {amountStr && isMinValid && !isBalanceValid && (
-        <div className="flex items-start gap-2 text-xs text-accent-red">
-          <FiAlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-          <span>
-            Insufficient balance. You can bet up to{" "}
-            <span className="font-medium">{spendable.toFixed(2)} XLM</span> —
-            Stellar keeps ~{RESERVE_BUFFER_XLM} XLM locked as the account reserve
-            and network fee.
-          </span>
+      {amount > 0 && isMinValid && !isBalanceValid && (
+        <div className="flex items-center gap-2 text-sm text-accent-red">
+          <FiAlertCircle className="w-4 h-4" />
+          <span>Insufficient balance (max {spendable.toFixed(2)} XLM)</span>
         </div>
       )}
+
+      {/* Submit */}
+      <button
+        type="button"
+        onClick={handleSubmit}
+        disabled={!canSubmit}
+        className={`w-full py-3 rounded-xl font-semibold text-sm transition-all duration-200 ${
+          canSubmit
+            ? side
+              ? "bg-accent-green text-slate-900 hover:bg-accent-green/90"
+              : "bg-accent-red text-white hover:bg-accent-red/90"
+            : "bg-surface-hover text-slate-600 cursor-not-allowed"
+        }`}
+      >
+        {loading ? "Placing Bet..." : `Bet on ${side ? "YES" : "NO"}`}
+      </button>
 
       {/* Tx progress */}
-      {stage !== "idle" && stage !== "confirmed" && (
-        <TxProgress step={stageTxStep(stage)} />
+      {loading && (
+        <TxProgress
+          step={stageTxStep(stage)}
+          estimatedFeeXLM={estimatedFeeXLM}
+          warning={simulationWarning}
+        />
       )}
 
-      {/* Simulation warning — shown when pre-flight predicts a revert */}
-      {simulationWarning && (
-        <div className="flex items-start gap-2 px-4 py-3 rounded-xl bg-yellow-500/10 border border-yellow-500/30 text-sm text-yellow-300">
-          <FiAlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-yellow-400" />
-          <div>
-            <p className="font-medium text-yellow-200 mb-0.5">Transaction would revert</p>
-            <p className="text-yellow-400 text-xs leading-snug">{simulationWarning}</p>
-            <p className="text-yellow-500 text-xs mt-1">No fee will be charged — the wallet was not opened.</p>
-          </div>
-        </div>
+      {/* Share */}
+      {showShare && (
+        <ShareBetButton
+          marketId={market.id}
+          side={side}
+          amount={amount}
+        />
       )}
 
-      {/* Error message */}
-      {error && (
-        <div className="px-4 py-2.5 rounded-xl bg-red-500/10 border border-red-500/20 text-sm text-red-400">
-          {error}
-        </div>
-      )}
-
-      {/* Submit button */}
-      {!showShare ? (
-        <button
-          onClick={handleSubmit}
-          disabled={!canSubmit}
-          className="w-full btn-primary py-3 text-base disabled:opacity-50 disabled:cursor-not-allowed"
-        >
-          {!connected
-            ? "Connect Wallet"
-            : !isActive
-              ? "Market Closed"
-              : stage === "simulating"
-                ? "Simulating…"
-                : loading
-                  ? "Processing..."
-                  : hasExistingBet
-                    ? "Increase Position"
-                    : "Place Bet"}
-        </button>
-      ) : (
-        <div className="space-y-3">
-          <div className="text-center text-sm text-accent-green font-medium">
-            Bet placed successfully!
-          </div>
-          <ShareBetButton
-            question={market.question}
-            amount={amount}
-            side={side ? "YES" : "NO"}
-            marketId={market.id}
-            referralAddress={publicKey || undefined}
-          />
-          <button
-            onClick={() => {
-              setShowShare(false);
-              setAmountStr("");
-              reset();
-            }}
-            className="w-full btn-secondary py-2.5 text-sm"
-          >
-            Place Another Bet
-          </button>
-        </div>
-      )}
-
-      {/* Finalize Outcome button when challenge window passes uncontested */}
+      {/* Finalize uncontested */}
       {canFinalizeUncontested && (
         <button
           type="button"
           onClick={handleFinalizeOutcome}
-          disabled={!connected || finalizing}
-          className="w-full btn-secondary py-2.5 text-sm font-semibold border-accent-green/40 text-accent-green hover:bg-accent-green/10 disabled:opacity-50"
+          disabled={finalizing}
+          className="w-full py-2.5 rounded-xl text-sm font-medium bg-surface-card border border-surface-border text-slate-300 hover:border-primary-600/50 transition-colors"
         >
           {finalizing ? "Finalizing..." : "Finalize Outcome"}
         </button>
