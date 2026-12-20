@@ -1,10 +1,10 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { useWallet } from "@/hooks/useWallet";
 import { useProfile } from "@/hooks/useProfile";
 import { useToken } from "@/hooks/useToken";
-import { getMarkets, getBet } from "@/services/market";
+import { getMarkets, getBet, claimBatch } from "@/services/market";
 import PointsCard from "@/components/profile/PointsCard";
 import TokenBalance from "@/components/profile/TokenBalance";
 import BetHistory from "@/components/profile/BetHistory";
@@ -12,8 +12,9 @@ import ReferralStats from "@/components/profile/ReferralStats";
 import Skeleton from "@/components/ui/Skeleton";
 import ErrorBoundary from "@/components/ui/ErrorBoundary";
 import WalletConnect from "@/components/wallet/WalletConnect";
+import TxProgress from "@/components/ui/TxProgress";
 import type { Market, Bet } from "@/types";
-import { FiUser, FiTrendingUp, FiHexagon, FiLink } from "react-icons/fi";
+import { FiUser, FiTrendingUp, FiHexagon, FiLink, FiCheckCircle } from "react-icons/fi";
 
 interface BetHistoryItem {
   market: Market;
@@ -21,53 +22,65 @@ interface BetHistoryItem {
 }
 
 export default function ProfilePage() {
-  const { publicKey, connected } = useWallet();
-  const { data: profile, loading: profileLoading } = useProfile(publicKey ?? undefined);
-  const { data: tokenData } = useToken(publicKey ?? undefined);
+  const { publicKey, connected, signTransaction } = useWallet();
+  const { data: profile, loading: profileLoading, mutate: mutateProfile } = useProfile(publicKey ?? undefined);
+  const { data: tokenData, mutate: mutateToken } = useToken(publicKey ?? undefined);
 
   const [bets, setBets] = useState<BetHistoryItem[]>([]);
   const [betsLoading, setBetsLoading] = useState(false);
+  const [claiming, setClaiming] = useState(false);
+  const [claimError, setClaimError] = useState<string | null>(null);
+  const [claimSuccess, setClaimSuccess] = useState(false);
 
   // Fetch user's bet history across all markets
-  useEffect(() => {
+  const loadBets = useCallback(async () => {
     if (!publicKey) {
       setBets([]);
       return;
     }
 
-    let mounted = true;
     setBetsLoading(true);
 
-    (async () => {
-      try {
-        const markets = await getMarkets();
-        const items: BetHistoryItem[] = [];
+    try {
+      const markets = await getMarkets();
+      const items: BetHistoryItem[] = [];
 
-        // Check each market for user's bet (in parallel batches)
-        const results = await Promise.allSettled(
-          markets.map(async (market) => {
-            const bet = await getBet(market.id, publicKey);
-            if (bet) return { market, bet };
-            return null;
-          })
-        );
+      // Check each market for user's bet (in parallel batches)
+      const results = await Promise.allSettled(
+        markets.map(async (market) => {
+          const bet = await getBet(market.id, publicKey);
+          if (bet) return { market, bet };
+          return null;
+        })
+      );
 
-        for (const r of results) {
-          if (r.status === "fulfilled" && r.value) {
-            items.push(r.value);
-          }
+      for (const r of results) {
+        if (r.status === "fulfilled" && r.value) {
+          items.push(r.value);
         }
-
-        if (mounted) setBets(items);
-      } catch {
-        // silently fail
-      } finally {
-        if (mounted) setBetsLoading(false);
       }
+
+      setBets(items);
+    } catch {
+      // silently fail
+    } finally {
+      setBetsLoading(false);
+    }
+  }, [publicKey]);
+
+  useEffect(() => {
+    let mounted = true;
+    if (!publicKey) {
+      setBets([]);
+      return;
+    }
+
+    (async () => {
+      if (mounted) await loadBets();
     })();
 
     return () => { mounted = false; };
-  }, [publicKey]);
+  }, [publicKey, loadBets]);
 
   // Not connected — show connect prompt
   if (!connected) {
@@ -124,6 +137,45 @@ export default function ProfilePage() {
   // Fall back to the leaderboard total if the bet scan hasn't loaded yet.
   const totalBetsPlaced = Math.max(bets.length, safe(stats?.totalBets));
   const totalStaked = bets.reduce((sum, b) => sum + safe(b.bet.amount), 0);
+
+  // Claimable markets: resolved, not cancelled, bet not yet claimed.
+  const claimable = bets.filter(
+    (b) => b.market.resolved && !b.market.cancelled && !b.bet.claimed
+  );
+  const claimableCount = claimable.length;
+  const aggregateXlm = claimable.reduce(
+    (sum, b) => sum + safe(b.bet.potentialPayout ?? b.bet.amount),
+    0
+  );
+  const aggregateIpred = claimable.reduce(
+    (sum, b) => sum + safe(b.bet.potentialReward ?? 0),
+    0
+  );
+
+  const handleClaimAll = async () => {
+    if (!publicKey || claimableCount === 0) return;
+    setClaiming(true);
+    setClaimError(null);
+    setClaimSuccess(false);
+
+    try {
+      const marketIds = claimable.map((b) => b.market.id);
+      await claimBatch(publicKey, marketIds, signTransaction);
+      setClaimSuccess(true);
+      // Invalidate cached balances and bet rows so portfolio refreshes.
+      await Promise.all([
+        mutateProfile(),
+        mutateToken(),
+        loadBets(),
+      ]);
+    } catch (err) {
+      setClaimError(
+        err instanceof Error ? err.message : "Failed to claim winnings"
+      );
+    } finally {
+      setClaiming(false);
+    }
+  };
 
   return (
     <div className="max-w-4xl mx-auto px-4 py-8 sm:py-12">
@@ -191,6 +243,55 @@ export default function ProfilePage() {
           </div>
         </div>
       </ErrorBoundary>
+
+      {/* Claim All Winnings */}
+      {claimableCount >= 2 && (
+        <ErrorBoundary fallbackTitle="Claim summary failed to load">
+          <div className="card mb-8">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2 mb-1">
+                  <FiCheckCircle className="w-4 h-4 text-accent-green" />
+                  <span className="text-sm text-slate-400">
+                    Claimable Winnings
+                  </span>
+                </div>
+                <p className="text-lg font-heading font-bold">
+                  {claimableCount} markets · {aggregateXlm.toFixed(2)} XLM
+                </p>
+                {aggregateIpred > 0 && (
+                  <p className="text-xs text-slate-500 mt-1">
+                    + {aggregateIpred.toFixed(2)} IPRED rewards
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={handleClaimAll}
+                disabled={claiming}
+                className="btn-primary whitespace-nowrap"
+              >
+                {claiming
+                  ? "Claiming..."
+                  : `Claim All (${claimableCount} markets · ${aggregateXlm.toFixed(2)} XLM)`}
+              </button>
+            </div>
+            {claiming && (
+              <div className="mt-4">
+                <TxProgress status="pending" label="Submitting claim_batch transactions..." />
+              </div>
+            )}
+            {claimSuccess && !claiming && (
+              <div className="mt-4">
+                <TxProgress status="success" label="All winnings claimed" />
+              </div>
+            )}
+            {claimError && (
+              <p className="mt-3 text-sm text-accent-red">{claimError}</p>
+            )}
+          </div>
+        </ErrorBoundary>
+      )}
 
       {/* Bet History */}
       <ErrorBoundary fallbackTitle="Bet history failed to load">
