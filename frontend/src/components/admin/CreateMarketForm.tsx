@@ -6,6 +6,11 @@ import { useToast } from "@/hooks/useToast";
 import { createMarket } from "@/services/market";
 import { MARKET_CATEGORIES } from "@/types";
 import type { MarketCategory } from "@/types";
+import {
+  sanitizeMarketTitle,
+  sanitizeEvidenceUrl,
+  MARKET_TITLE_MAX_LENGTH,
+} from "@/lib/sanitize";
 import { FiPlusCircle, FiImage, FiClock, FiHelpCircle, FiTag } from "react-icons/fi";
 import Spinner from "@/components/ui/Spinner";
 import TxProgress from "@/components/ui/TxProgress";
@@ -38,7 +43,10 @@ export default function CreateMarketForm() {
     : durationSecs;
 
   const handleSubmit = useCallback(async () => {
-    if (!publicKey || !question.trim()) return;
+    const sanitizedQuestion = sanitizeMarketTitle(question);
+    const sanitizedImageUrl = sanitizeEvidenceUrl(imageUrl);
+
+    if (!publicKey || !sanitizedQuestion) return;
     if (!effectiveDuration || effectiveDuration <= 0) {
       setError("Duration must be positive");
       return;
@@ -52,8 +60,8 @@ export default function CreateMarketForm() {
       setStage("signing");
       const result = await createMarket(
         publicKey,
-        question.trim(),
-        imageUrl.trim() || "",
+        sanitizedQuestion,
+        sanitizedImageUrl,
         category,
         effectiveDuration,
         signTransaction
@@ -99,11 +107,11 @@ export default function CreateMarketForm() {
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
             rows={3}
-            maxLength={200}
+            maxLength={MARKET_TITLE_MAX_LENGTH}
             className="w-full px-4 py-3 rounded-xl bg-surface-hover border border-surface-border text-white text-sm resize-none focus:outline-none focus:ring-2 focus:ring-primary-500/50"
           />
           <span className="text-xs text-slate-600 mt-1 block text-right">
-            {question.length}/200
+            {question.length}/{MARKET_TITLE_MAX_LENGTH}
           </span>
         </div>
 
