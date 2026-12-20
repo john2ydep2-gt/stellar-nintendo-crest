@@ -244,15 +244,103 @@ export function buildBetListQuery(filter: BetFilter): ParameterizedQuery {
 
 /**
  * Asserts that an identifier (table name, column name) contains only
- * alphanumeric characters and underscores.
- *
- * This guards against second-order injection where a column name constructed
- * from partially-trusted input is used in a quoted identifier.
+ * alphanumeric characters and underscores, and does not start with a digit.
  */
-function assertSafeIdentifier(name: string): void {
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-    throw new Error(
-      `SQL injection guard: identifier "${name}" contains disallowed characters`
-    );
+export function assertSafeIdentifier(identifier: string): void {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(identifier)) {
+    throw new Error(`SQL injection guard: unsafe identifier "${identifier}"`);
   }
+}
+
+// ── Oracle key store queries (#402) ──────────────────────────────────────────
+
+/**
+ * Minimal query executor interface compatible with `pg` Pool/Client.
+ * Kept structural so the store can be wired to any Postgres driver.
+ */
+export interface QueryExecutor {
+  query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
+}
+
+/**
+ * Row shape persisted in the `oracle_api_keys` table.
+ */
+export interface OracleApiKeyRow {
+  key_id: string;
+  key_hash: string;
+  label: string | null;
+  created_at: string | Date;
+  revoked_at: string | Date | null;
+  last_used_at: string | Date | null;
+}
+
+/**
+ * Row shape persisted in the `oracle_key_audit_logs` table.
+ */
+export interface OracleKeyAuditLogRow {
+  key_id: string;
+  action: string;
+  actor: string | null;
+  metadata: Record<string, unknown> | null;
+  created_at: string | Date;
+}
+
+/**
+ * Builds a parameterized INSERT for a new oracle API key.
+ */
+export function buildOracleKeyInsertQuery(row: {
+  keyId: string;
+  keyHash: string;
+  label?: string | null;
+}): ParameterizedQuery {
+  return buildInsertQuery("oracle_api_keys", {
+    key_id: row.keyId,
+    key_hash: row.keyHash,
+    label: row.label ?? null,
+  });
+}
+
+/**
+ * Builds a parameterized SELECT for an oracle API key by its public keyId.
+ */
+export function buildOracleKeySelectQuery(keyId: string): ParameterizedQuery {
+  return sql`SELECT * FROM "oracle_api_keys" WHERE "key_id" = ${keyId} LIMIT 1`;
+}
+
+/**
+ * Builds a parameterized UPDATE that revokes an oracle API key.
+ */
+export function buildOracleKeyRevokeQuery(keyId: string): ParameterizedQuery {
+  return sql`UPDATE "oracle_api_keys" SET "revoked_at" = NOW() WHERE "key_id" = ${keyId} AND "revoked_at" IS NULL`;
+}
+
+/**
+ * Builds a parameterized UPDATE that records key usage.
+ */
+export function buildOracleKeyTouchQuery(keyId: string): ParameterizedQuery {
+  return sql`UPDATE "oracle_api_keys" SET "last_used_at" = NOW() WHERE "key_id" = ${keyId}`;
+}
+
+/**
+ * Builds a parameterized INSERT for an oracle key audit log entry.
+ */
+export function buildOracleKeyAuditInsertQuery(entry: {
+  keyId: string;
+  action: string;
+  actor?: string | null;
+  metadata?: Record<string, unknown> | null;
+}): ParameterizedQuery {
+  return buildInsertQuery("oracle_key_audit_logs", {
+    key_id: entry.keyId,
+    action: entry.action,
+    actor: entry.actor ?? null,
+    metadata: entry.metadata ?? null,
+  });
+}
+
+/**
+ * Builds a parameterized SELECT for audit logs of a given key.
+ */
+export function buildOracleKeyAuditSelectQuery(keyId: string): ParameterizedQuery {
+  return sql`SELECT * FROM "oracle_key_audit_logs" WHERE "key_id" = ${keyId} ORDER BY "created_at" DESC`;
 }
