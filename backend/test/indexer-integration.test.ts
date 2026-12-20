@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { handleBetPlaced, type BetPlacedEvent, type BetRow, type MarketTotals } from "../src/indexer/bet-placed";
 import { EventRouter } from "../src/indexer/event-router";
 import type { RawContractEvent } from "../src/indexer/event-schema";
 import { parseScValTopics } from "../src/indexer/scval-parser";
+import { backfill, parseBackfillArgs, resolveGap } from "../src/indexer/backfill";
 
 /** In-memory store that behaves like the transactional PostgreSQL store. */
 function memoryStore() {
@@ -161,5 +162,145 @@ describe("ScVal topic parsing", () => {
     expect(topics).toEqual([null]);
     expect(errors).toHaveLength(1);
     expect(errors[0]).toMatchObject({ raw: "0xdeadbeef" });
+  });
+});
+
+describe("backfill gap detection and backoff", () => {
+  it("recovers a missing ledger via resolveGap before advancing the checkpoint", async () => {
+    const eventsByLedger: Record<number, Array<{ ledger: number; topic: string }>> = {
+      1: [{ ledger: 1, topic: "bet_placed" }],
+      3: [{ ledger: 3, topic: "bet_placed" }],
+    };
+    const rpc = {
+      getEvents: vi.fn(async ({ startLedger, endLedger }: { startLedger: number; endLedger: number }) => {
+        const events = Object.values(eventsByLedger)
+          .flat()
+          .filter((e) => e.ledger >= startLedger && e.ledger <= endLedger);
+        return { events, latestLedger: 3 };
+      }),
+    };
+    const resolveGapSpy = vi.fn(async (from: number, to: number) => {
+      // Simulate recovery of the missing ledger 2.
+      eventsByLedger[2] = [{ ledger: 2, topic: "bet_placed" }];
+      return eventsByLedger[2];
+    });
+    const checkpoints: number[] = [];
+    const store = {
+      getCheckpoint: async () => 0,
+      saveCheckpoint: async (ledger: number) => {
+        checkpoints.push(ledger);
+      },
+    };
+
+    await backfill({
+      rpc: rpc as any,
+      store: store as any,
+      fromLedger: 1,
+      toLedger: 3,
+      batchSize: 10,
+      resolveGap: resolveGapSpy as any,
+      onEvent: async () => {},
+    });
+
+    expect(resolveGapSpy).toHaveBeenCalled();
+    expect(checkpoints[checkpoints.length - 1]).toBe(3);
+  });
+
+  it("halts without advancing the checkpoint when a gap cannot be resolved", async () => {
+    const rpc = {
+      getEvents: vi.fn(async () => ({
+        events: [{ ledger: 1, topic: "bet_placed" }, { ledger: 3, topic: "bet_placed" }],
+        latestLedger: 3,
+      })),
+    };
+    const resolveGapSpy = vi.fn(async () => {
+      throw new Error("unresolved gap");
+    });
+    const checkpoints: number[] = [];
+    const store = {
+      getCheckpoint: async () => 0,
+      saveCheckpoint: async (ledger: number) => {
+        checkpoints.push(ledger);
+      },
+    };
+
+    await expect(
+      backfill({
+        rpc: rpc as any,
+        store: store as any,
+        fromLedger: 1,
+        toLedger: 3,
+        batchSize: 10,
+        resolveGap: resolveGapSpy as any,
+        onEvent: async () => {},
+      }),
+    ).rejects.toThrow();
+
+    expect(resolveGapSpy).toHaveBeenCalled();
+    expect(checkpoints).not.toContain(3);
+  });
+
+  it("resumes from a saved checkpoint", async () => {
+    const rpc = {
+      getEvents: vi.fn(async ({ startLedger }: { startLedger: number }) => ({
+        events: [{ ledger: startLedger, topic: "bet_placed" }],
+        latestLedger: 5,
+      })),
+    };
+    const store = {
+      getCheckpoint: async () => 3,
+      saveCheckpoint: async () => {},
+    };
+
+    await backfill({
+      rpc: rpc as any,
+      store: store as any,
+      fromLedger: 1,
+      toLedger: 5,
+      batchSize: 10,
+      resolveGap: (async () => []) as any,
+      onEvent: async () => {},
+    });
+
+    expect(rpc.getEvents).toHaveBeenCalledWith(
+      expect.objectContaining({ startLedger: 4 }),
+    );
+  });
+
+  it("waits with exponential backoff between resolveGap retry attempts", async () => {
+    const delays: number[] = [];
+    const originalSetTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {
+      delays.push(ms ?? 0);
+      fn();
+      return 0 as any;
+    }) as any);
+
+    let attempts = 0;
+    const rpc = {
+      getEvents: vi.fn(async () => {
+        attempts += 1;
+        if (attempts < 3) throw new Error("rpc degraded");
+        return { events: [{ ledger: 2, topic: "bet_placed" }], latestLedger: 2 };
+      }),
+    };
+
+    try {
+      await resolveGap(rpc as any, 2, 2, { maxAttempts: 3 });
+    } finally {
+      vi.restoreAllMocks();
+      globalThis.setTimeout = originalSetTimeout;
+    }
+
+    expect(delays.length).toBeGreaterThanOrEqual(2);
+    // Backoff should grow exponentially (500ms * 2^attempt) with jitter.
+    expect(delays[0]).toBeGreaterThanOrEqual(500);
+    expect(delays[1]).toBeGreaterThanOrEqual(1000);
+  });
+
+  it("parses --batch-size and --dry-run CLI options", () => {
+    const parsed = parseBackfillArgs(["--batch-size", "250", "--dry-run"]);
+    expect(parsed.batchSize).toBe(250);
+    expect(parsed.dryRun).toBe(true);
   });
 });
