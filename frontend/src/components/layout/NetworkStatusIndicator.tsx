@@ -161,6 +161,15 @@ export default function NetworkStatusIndicator() {
         {fetchError && !feeStats && <span className="text-red-400">Error</span>}
       </button>
 
+      {/* Live region announcing connectivity transitions */}
+      <span role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {fetchError
+          ? `Stellar network offline: ${fetchError}`
+          : status === "loading"
+            ? "Stellar network reconnecting"
+            : `Stellar network live: ${STATUS_LABEL[status]}`}
+      </span>
+
       {/* Detail modal */}
       {modalOpen && (
         <div
@@ -221,55 +230,6 @@ export default function NetworkStatusIndicator() {
               />
               <Stat
                 label="Base fee (p99)"
-                value={feeStats ? `${feeStats.baseFeeP99} stroops` : "—"}
-              />
-              <Stat
-                label="Ledger close time"
-                value={feeStats ? `~${feeStats.ledgerCloseTimeAvg}s` : "—"}
-              />
-              <Stat
-                label="RPC latency"
-                value={
-                  rpcLatency.latencyMs !== null
-                    ? `${rpcLatency.latencyMs}ms`
-                    : "—"
-                }
-              />
-            </div>
+ 
 
-            {fetchError && (
-              <p className="text-xs text-red-400 bg-red-500/10 rounded-lg px-3 py-2">
-                {fetchError}
-              </p>
-            )}
-
-            {/* Footer */}
-            <div className="flex items-center justify-between text-xs text-slate-600">
-              <span>
-                {rpcLatency.measuredAt
-                  ? `Updated ${rpcLatency.measuredAt.toLocaleTimeString()}`
-                  : "Fetching…"}
-              </span>
-              <button
-                type="button"
-                onClick={fetchFeeStats}
-                className="text-primary-400 hover:text-primary-300 transition-colors"
-              >
-                Refresh
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </>
-  );
-}
-
-function Stat({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="rounded-xl bg-surface-hover px-3 py-2.5">
-      <p className="text-[11px] text-slate-500 mb-0.5">{label}</p>
-      <p className="text-sm font-medium text-slate-200">{value}</p>
-    </div>
-  );
-}
+/* … truncated 1600 chars — edit only what you need near the top … */

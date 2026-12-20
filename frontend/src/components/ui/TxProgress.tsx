@@ -17,6 +17,14 @@ const STEPS: { key: TxStep; label: string }[] = [
   { key: "confirmed", label: "Confirmed" },
 ];
 
+const STAGE_ANNOUNCEMENTS: Record<TxStep, string> = {
+  building: "Simulating",
+  signing: "Awaiting wallet signature",
+  submitting: "Submitting to Stellar",
+  confirmed: "Confirmed",
+  failed: "Failed",
+};
+
 function getStepIndex(step: TxStep): number {
   return STEPS.findIndex((s) => s.key === step);
 }
@@ -29,6 +37,9 @@ export default function TxProgress({ step }: TxProgressProps) {
           <FiX className="w-3.5 h-3.5 text-accent-red" />
         </div>
         <span className="text-sm font-medium text-accent-red">Transaction Failed</span>
+        <span role="status" aria-live="polite" className="sr-only">
+          {STAGE_ANNOUNCEMENTS.failed}
+        </span>
       </div>
     );
   }
@@ -77,6 +88,9 @@ export default function TxProgress({ step }: TxProgressProps) {
           </React.Fragment>
         );
       })}
+      <span role="status" aria-live="polite" className="sr-only">
+        {STAGE_ANNOUNCEMENTS[step]}
+      </span>
     </div>
   );
 }
