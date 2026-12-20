@@ -12,6 +12,7 @@
  * interval, so the page updates automatically without manual intervention.
  */
 
+const fs = require('fs');
 const http = require('http');
 const https = require('https');
 const { URL } = require('url');
@@ -20,45 +21,54 @@ const PORT = parseInt(process.env.STATUS_PAGE_PORT || '8080', 10);
 const PROBE_INTERVAL_MS = parseInt(process.env.STATUS_PROBE_INTERVAL_MS || '30000', 10);
 const PROBE_TIMEOUT_MS = parseInt(process.env.STATUS_PROBE_TIMEOUT_MS || '5000', 10);
 
+const STELLAR_NETWORK = (process.env.STELLAR_NETWORK || 'mainnet').toLowerCase() === 'testnet' ? 'testnet' : 'mainnet';
+const NETWORK_DEFAULTS = {
+  mainnet: {
+    horizon: 'https://horizon.stellar.org',
+    rpc: 'https://soroban-rpc.stellar.org',
+  },
+  testnet: {
+    horizon: 'https://horizon-testnet.stellar.org',
+    rpc: 'https://soroban-testnet.stellar.org',
+  },
+};
+
 const ENDPOINTS = {
-  horizon: process.env.STELLAR_HORIZON_URL || 'https://horizon.stellar.org',
-  rpc: process.env.STELLAR_RPC_URL || 'https://soroban-testnet.stellar.org',
+  horizon: process.env.STELLAR_HORIZON_URL || NETWORK_DEFAULTS[STELLAR_NETWORK].horizon,
+  rpc: process.env.STELLAR_RPC_URL || NETWORK_DEFAULTS[STELLAR_NETWORK].rpc,
   indexer: process.env.INDEXER_HEALTH_URL || 'http://localhost:3001/health',
   oracle: process.env.ORACLE_HEALTH_URL || 'http://localhost:3002/health',
   api: process.env.BACKEND_API_URL || 'http://localhost:3000/health',
 };
 
 const COMPONENTS = [
-  { id: 'horizon', name: 'Stellar Horizon / RPC Node', probe: 'horizon' },
+  { id: 'horizon', name: 'Stellar Horizon Node', probe: 'horizon' },
+  { id: 'soroban-rpc', name: 'Soroban RPC', probe: 'rpc', rpc: true },
   { id: 'indexer', name: 'Chain Indexer & Event Processing', probe: 'indexer' },
   { id: 'oracle', name: 'Optimistic Oracle Resolvers', probe: 'oracle' },
   { id: 'api', name: 'Backend REST API', probe: 'api' },
 ];
 
-// Historical incident post-mortem log. Newest first.
-const INCIDENTS = [
-  {
-    date: '2024-11-02',
-    title: 'Horizon ingestion lag',
-    severity: 'degraded',
-    summary:
-      'Horizon ledger ingestion fell behind by ~40 ledgers due to a database connection pool exhaustion. RPC reads remained available. Pool limits were raised and a saturation alert was added.',
-  },
-  {
-    date: '2024-09-18',
-    title: 'Indexer event processing stall',
-    severity: 'partial-outage',
-    summary:
-      'The chain indexer stopped advancing after a malformed event payload. Events were replayed from the last checkpoint and payload validation was hardened.',
-  },
-];
+const INCIDENTS_FILE = process.env.STATUS_INCIDENTS_FILE || '';
+
+function loadIncidents() {
+  if (!INCIDENTS_FILE) return [];
+  try {
+    const raw = fs.readFileSync(INCIDENTS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err) {
+    return [];
+  }
+}
 
 const state = {
   components: {},
   lastUpdated: null,
+  incidents: loadIncidents(),
 };
 
-function request(url, timeoutMs) {
+function request(url, timeoutMs, options) {
   return new Promise((resolve) => {
     let parsed;
     try {
@@ -66,6 +76,15 @@ function request(url, timeoutMs) {
     } catch (err) {
       resolve({ ok: false, latencyMs: null, error: 'invalid url' });
       return;
+    }
+
+    const opts = options || {};
+    const method = opts.method || 'GET';
+    const body = opts.body || null;
+    const headers = Object.assign({}, opts.headers || {});
+    if (body) {
+      headers['Content-Type'] = headers['Content-Type'] || 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(body);
     }
 
     const lib = parsed.protocol === 'https:' ? https : http;
@@ -76,16 +95,22 @@ function request(url, timeoutMs) {
         hostname: parsed.hostname,
         port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
         path: parsed.pathname + parsed.search,
-        method: 'GET',
+        method,
+        headers,
         timeout: timeoutMs,
       },
       (res) => {
-        res.resume();
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          data += chunk;
+        });
         res.on('end', () => {
           resolve({
             ok: res.statusCode >= 200 && res.statusCode < 400,
             statusCode: res.statusCode,
             latencyMs: Date.now() - startedAt,
+            body: data,
           });
         });
       }
@@ -97,6 +122,7 @@ function request(url, timeoutMs) {
     req.on('error', (err) => {
       resolve({ ok: false, latencyMs: null, error: err.message });
     });
+    if (body) req.write(body);
     req.end();
   });
 }
@@ -107,9 +133,38 @@ function deriveStatus(result) {
   return 'operational';
 }
 
+function parseIndexerLag(body) {
+  if (!body) return null;
+  try {
+    const parsed = JSON.parse(body);
+    const lag = parsed.indexerLagLedgers !== undefined ? parsed.indexerLagLedgers : parsed.lagLedgers;
+    return typeof lag === 'number' && Number.isFinite(lag) ? lag : null;
+  } catch (err) {
+    return null;
+  }
+}
+
 async function probeComponent(component) {
   const target = ENDPOINTS[component.probe];
-  const result = await request(target, PROBE_TIMEOUT_MS);
+  let result;
+  if (component.rpc) {
+    result = await request(target, PROBE_TIMEOUT_MS, {
+      method: 'POST',
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getHealth' }),
+    });
+    if (result.ok && result.body) {
+      try {
+        const parsed = JSON.parse(result.body);
+        if (parsed.error || (parsed.result && parsed.result.status && parsed.result.status !== 'healthy')) {
+          result.ok = false;
+        }
+      } catch (err) {
+        result.ok = false;
+      }
+    }
+  } else {
+    result = await request(target, PROBE_TIMEOUT_MS);
+  }
   const status = deriveStatus(result);
 
   const entry = {
@@ -120,12 +175,12 @@ async function probeComponent(component) {
     checkedAt: new Date().toISOString(),
   };
 
-  if (component.id === 'horizon') {
+  if (component.id === 'soroban-rpc') {
     entry.rpcStatus = result.ok ? 'reachable' : 'unreachable';
   }
 
   if (component.id === 'indexer') {
-    entry.indexerLagLedgers = result.ok ? 0 : null;
+    entry.indexerLagLedgers = result.ok ? parseIndexerLag(result.body) : null;
   }
 
   state.components[component.id] = entry;
@@ -168,7 +223,7 @@ function renderStatusPage() {
     );
   }).join('');
 
-  const incidents = INCIDENTS.map(
+  const incidents = state.incidents.map(
     (i) =>
       '<li><strong>' +
       i.date +
@@ -231,7 +286,7 @@ const server = http.createServer((req, res) => {
         overall: overallStatus(),
         lastUpdated: state.lastUpdated,
         components: state.components,
-        incidents: INCIDENTS,
+        incidents: state.incidents,
       })
     );
     return;
