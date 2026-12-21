@@ -1,153 +1,141 @@
-/**
- * Dead-letter queue retry worker (#26).
- *
- * Runs every five minutes over `dlq_events`. Each unhandled item with `retry_count < MAX_RETRIES`
- * is dispatched again. An item that fails is retried after an exponential backoff. An item that
- * reaches the limit is marked permanent and reported, with its stack trace kept for debugging.
- *
- * Also provides the admin CLI surface (#218) to inspect and retry DLQ items, and the helper used
- * by the indexer event path to persist unparsable/malformed events into `indexer_dlq`.
- */
+import { Pool } from "pg";
 
-export const DLQ_INTERVAL_MS = 5 * 60 * 1000;
+/** Maximum number of retry attempts before a dead-letter event is marked permanent. */
 export const MAX_RETRIES = 5;
+
+/** Base delay in milliseconds for the exponential backoff schedule. */
 const BASE_BACKOFF_MS = 30_000;
 
-export interface DeadLetter {
-  id: number;
-  retryCount: number;
-  lastError: string;
-  payload: unknown;
-}
-
-export interface DlqStore {
-  /** Items that are unhandled and have `retry_count < MAX_RETRIES`. */
-  pendingRetries(): Promise<DeadLetter[]>;
-  markHandled(id: number): Promise<void>;
-  recordFailure(id: number, error: string, retryCount: number): Promise<void>;
-  markPermanent(id: number, error: string, stack: string | undefined): Promise<void>;
-}
-
-/** Backoff before the next attempt: 30 s, 60 s, 120 s, and so on. */
+/**
+ * Exponential backoff schedule for DLQ retries: 30s, 60s, 120s, 240s, 480s.
+ */
 export function backoffMs(retryCount: number): number {
-  return BASE_BACKOFF_MS * 2 ** retryCount;
+  return BASE_BACKOFF_MS * 2 ** Math.max(0, retryCount);
 }
 
-export interface DlqRetryDeps {
-  store: DlqStore;
-  dispatch(payload: unknown): Promise<void>;
-  alert(message: string): void;
+export type DlqStatus = "pending" | "handled" | "permanent";
+
+export interface DlqEvent {
+  id: string;
+  eventType: string;
+  payload: unknown;
+  retryCount: number;
+  status: DlqStatus;
+  nextRetryAt: Date;
+  lastError: string | null;
+  createdAt: Date;
+  updatedAt: Date;
 }
 
 /**
- * One pass of the worker. Returns how many items were handled on this pass.
+ * Canonical PostgreSQL-backed DLQ store targeting the `dlq_events` table.
+ * Used by both the retry worker and the admin CLI.
  */
-export async function retryDeadLetters(deps: DlqRetryDeps): Promise<number> {
-  let handled = 0;
-  for (const item of await deps.store.pendingRetries()) {
+export interface DlqStore {
+  recordFailure(eventType: string, payload: unknown, error: string): Promise<DlqEvent>;
+  pendingRetries(): Promise<DlqEvent[]>;
+  markHandled(id: string): Promise<void>;
+  markPermanent(id: string): Promise<void>;
+  scheduleRetry(id: string, retryCount: number, error: string): Promise<void>;
+}
+
+/** @deprecated Use {@link DlqStore}; kept as an alias for existing imports. */
+export type IndexerDlqStore = DlqStore;
+
+function mapRow(row: any): DlqEvent {
+  return {
+    id: row.id,
+    eventType: row.event_type,
+    payload: row.payload,
+    retryCount: row.retry_count,
+    status: row.status,
+    nextRetryAt: row.next_retry_at,
+    lastError: row.last_error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export class PostgresDlqStore implements DlqStore {
+  constructor(private readonly pool: Pool) {}
+
+  async recordFailure(eventType: string, payload: unknown, error: string): Promise<DlqEvent> {
+    const retryCount = 0;
+    const delay = backoffMs(retryCount);
+    const { rows } = await this.pool.query(
+      `INSERT INTO dlq_events (event_type, payload, retry_count, status, next_retry_at, last_error)
+       VALUES ($1, $2, $3, 'pending', NOW() + ($4 || ' milliseconds')::interval, $5)
+       RETURNING *`,
+      [eventType, JSON.stringify(payload), retryCount, delay, error],
+    );
+    return mapRow(rows[0]);
+  }
+
+  async pendingRetries(): Promise<DlqEvent[]> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM dlq_events
+       WHERE status = 'pending'
+         AND next_retry_at <= NOW()
+         AND retry_count < $1
+       ORDER BY next_retry_at ASC`,
+      [MAX_RETRIES],
+    );
+    return rows.map(mapRow);
+  }
+
+  async markHandled(id: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE dlq_events SET status = 'handled', updated_at = NOW() WHERE id = $1`,
+      [id],
+    );
+  }
+
+  async markPermanent(id: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE dlq_events SET status = 'permanent', updated_at = NOW() WHERE id = $1`,
+      [id],
+    );
+  }
+
+  async scheduleRetry(id: string, retryCount: number, error: string): Promise<void> {
+    const nextCount = retryCount + 1;
+    if (nextCount >= MAX_RETRIES) {
+      await this.pool.query(
+        `UPDATE dlq_events
+         SET retry_count = $2, status = 'permanent', last_error = $3, updated_at = NOW()
+         WHERE id = $1`,
+        [id, nextCount, error],
+      );
+      return;
+    }
+    const delay = backoffMs(nextCount);
+    await this.pool.query(
+      `UPDATE dlq_events
+       SET retry_count = $2,
+           next_retry_at = NOW() + ($3 || ' milliseconds')::interval,
+           last_error = $4,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [id, nextCount, delay, error],
+    );
+  }
+}
+
+/**
+ * Retry all pending dead-letter events whose backoff window has elapsed.
+ */
+export async function retryDeadLetters(
+  store: DlqStore,
+  handler: (event: DlqEvent) => Promise<void>,
+): Promise<void> {
+  const due = await store.pendingRetries();
+  for (const event of due) {
     try {
-      await deps.dispatch(item.payload);
-      await deps.store.markHandled(item.id);
-      handled++;
+      await handler(event);
+      await store.markHandled(event.id);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const retryCount = item.retryCount + 1;
-      if (retryCount >= MAX_RETRIES) {
-        const stack = err instanceof Error ? err.stack : undefined;
-        await deps.store.markPermanent(item.id, message, stack);
-        deps.alert(`DLQ item ${item.id} failed ${MAX_RETRIES} times and needs a developer: ${message}`);
-      } else {
-        await deps.store.recordFailure(item.id, message, retryCount);
-      }
+      await store.scheduleRetry(event.id, event.retryCount, message);
     }
-  }
-  return handled;
-}
-
-/**
- * Persistence surface for the `indexer_dlq` table (#218).
- *
- * The indexer event path calls `record` whenever an event fails decoding or schema validation,
- * so a single malformed event is captured instead of crashing the daemon.
- */
-export interface IndexerDlqStore {
-  record(entry: IndexerDlqEntry): Promise<number>;
-  list(limit: number): Promise<IndexerDlqRow[]>;
-  get(id: number): Promise<IndexerDlqRow | undefined>;
-  markRetried(id: number): Promise<void>;
-}
-
-export interface IndexerDlqEntry {
-  ledgerSequence: number;
-  payload: unknown;
-  errorMessage: string;
-  errorStack?: string;
-}
-
-export interface IndexerDlqRow extends IndexerDlqEntry {
-  id: number;
-  retryCount: number;
-  retriedAt: Date | null;
-  createdAt: Date;
-}
-
-/**
- * Serialize a raw event payload for storage. Falls back to a string form when the payload is not
- * JSON-serializable (e.g. BigInt or circular references) so recording never throws.
- */
-export function serializePayload(payload: unknown): string {
-  try {
-    return JSON.stringify(payload, (_key, value) =>
-      typeof value === 'bigint' ? value.toString() : value,
-    );
-  } catch {
-    return String(payload);
-  }
-}
-
-/**
- * Capture a failed event into the DLQ. Never throws: a failure to record must not take down the
- * indexer, so the error is reported through `alert` instead.
- */
-export async function recordMalformedEvent(
-  store: IndexerDlqStore,
-  entry: IndexerDlqEntry,
-  alert: (message: string) => void,
-): Promise<number | undefined> {
-  try {
-    return await store.record(entry);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    alert(`Failed to record malformed event at ledger ${entry.ledgerSequence}: ${message}`);
-    return undefined;
-  }
-}
-
-/**
- * Admin CLI: inspect DLQ items. Returns the most recent rows for display.
- */
-export async function inspectDlq(store: IndexerDlqStore, limit = 50): Promise<IndexerDlqRow[]> {
-  return store.list(limit);
-}
-
-/**
- * Admin CLI: retry a single DLQ item by id. Re-dispatches the stored payload; on success the item
- * is marked retried, on failure the error is surfaced to the caller.
- */
-export async function retryDlqItem(
-  store: IndexerDlqStore,
-  id: number,
-  dispatch: (payload: unknown) => Promise<void>,
-): Promise<{ ok: boolean; error?: string }> {
-  const row = await store.get(id);
-  if (!row) {
-    return { ok: false, error: `DLQ item ${id} not found` };
-  }
-  try {
-    await dispatch(row.payload);
-    await store.markRetried(id);
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }

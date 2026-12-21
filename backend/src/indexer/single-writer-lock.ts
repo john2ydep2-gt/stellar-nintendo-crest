@@ -1,63 +1,125 @@
 /**
- * Single-writer advisory lock for the indexer (#24).
+ * Single-writer advisory lock for the indexer.
  *
- * Only the process holding the PostgreSQL advisory lock writes. Other instances stand by and
- * retry, so a second instance started by mistake cannot double-write. The lock is held on one
- * connection, and a heartbeat keeps the poller marked active. When the holder exits, the lock is
- * released with the connection, and a standby takes over on its next attempt.
+ * PostgreSQL session advisory locks are released automatically when the
+ * underlying TCP connection drops. Without a liveness check, a standby
+ * indexer can acquire the lock while the original instance still believes
+ * it is the writer, causing split-brain double writes. This module adds a
+ * periodic heartbeat ping and disconnect handling so the writer flips to
+ * `false` and aborts in-flight work as soon as the session is lost.
  */
 
 export interface LockConnection {
-  /** `pg_try_advisory_lock(id)` on this connection. */
-  tryLock(id: bigint): Promise<boolean>;
-  /** `pg_advisory_unlock(id)` on this connection. */
-  unlock(id: bigint): Promise<void>;
+  /** Acquire the advisory lock. Resolves true if acquired, false otherwise. */
+  lock(lockId: number): Promise<boolean>;
+  /** Release the advisory lock. */
+  unlock(lockId: number): Promise<void>;
+  /** Liveness probe executed every heartbeatMs. Should reject if the session is dead. */
+  ping?(): Promise<void>;
+  /** Register a callback invoked when the underlying session closes or errors. */
+  onDisconnect?(cb: () => void): void;
 }
 
-export const INDEXER_LOCK_ID = 0x1d7e2a4n;
-
 export interface SingleWriterOptions {
-  lockId?: bigint;
-  retryMs?: number;
+  /** Interval in milliseconds between liveness pings. Defaults to 5000. */
   heartbeatMs?: number;
 }
 
-/**
- * Tries the lock once. Returns `true` when this instance is now the active writer.
- */
-export async function acquireWriter(conn: LockConnection, lockId = INDEXER_LOCK_ID): Promise<boolean> {
-  return conn.tryLock(lockId);
+const DEFAULT_HEARTBEAT_MS = 5_000;
+
+export interface SingleWriterHandle {
+  /** True while this instance holds the advisory lock and the session is alive. */
+  isStillWriter(): boolean;
+  /** Aborted when the lock is lost or the session drops. */
+  signal: AbortSignal;
+  /** Release the lock and stop heartbeating. */
+  stop(): Promise<void>;
 }
 
 /**
- * Runs `poll` while holding the lock. Keeps trying while standing by, and calls `onStandby`
- * each time the lock is held elsewhere. `isStopping` lets the caller stop cleanly on shutdown.
+ * Run `poll` as the single writer guarded by a PostgreSQL advisory lock.
+ *
+ * The returned handle exposes `isStillWriter()` and an `AbortSignal` that is
+ * aborted as soon as the lock connection drops or a heartbeat ping fails.
  */
 export async function runAsSingleWriter(
   conn: LockConnection,
-  poll: (isStillWriter: () => boolean) => Promise<void>,
-  opts: SingleWriterOptions & {
-    onStandby: () => void;
-    isStopping: () => boolean;
-    sleep: (ms: number) => Promise<void>;
-  },
-): Promise<void> {
-  const lockId = opts.lockId ?? INDEXER_LOCK_ID;
-  const retryMs = opts.retryMs ?? 5_000;
+  lockId: number,
+  poll: (signal: AbortSignal) => Promise<void>,
+  options: SingleWriterOptions = {},
+): Promise<SingleWriterHandle> {
+  const heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
+  const controller = new AbortController();
+  let writer = false;
+  let stopped = false;
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 
-  while (!opts.isStopping()) {
-    if (await acquireWriter(conn, lockId)) {
-      let writer = true;
-      const isStillWriter = () => writer && !opts.isStopping();
-      try {
-        await poll(isStillWriter);
-      } finally {
-        writer = false;
-        await conn.unlock(lockId);
-      }
-      return;
-    }
-    opts.onStandby();
-    await opts.sleep(retryMs);
+  const loseLock = () => {
+    if (!writer && controller.signal.aborted) return;
+    writer = false;
+    if (!controller.signal.aborted) controller.abort();
+  };
+
+  const acquired = await conn.lock(lockId);
+  if (!acquired) {
+    return {
+      isStillWriter: () => false,
+      signal: controller.signal,
+      stop: async () => {},
+    };
   }
+
+  writer = true;
+
+  // React immediately to a dropped/errored PG session.
+  conn.onDisconnect?.(() => {
+    loseLock();
+  });
+
+  // Periodic liveness probe. A failed ping means the session is gone and the
+  // advisory lock has been released server-side, so stop writing immediately.
+  if (conn.ping) {
+    heartbeatTimer = setInterval(() => {
+      if (stopped || !writer) return;
+      conn
+        .ping!()
+        .then(() => {
+          // Session still alive.
+        })
+        .catch(() => {
+          loseLock();
+        });
+    }, heartbeatMs);
+    // Do not keep the event loop alive solely for the heartbeat.
+    if (typeof heartbeatTimer === "object" && heartbeatTimer && "unref" in heartbeatTimer) {
+      (heartbeatTimer as { unref?: () => void }).unref?.();
+    }
+  }
+
+  // Kick off the poll loop; it observes the AbortSignal to cancel in-flight work.
+  const pollPromise = poll(controller.signal).catch(() => {
+    // Poll errors are surfaced by the caller's own handling; here we only
+    // ensure the lock is released.
+  });
+
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
+    writer = false;
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    if (!controller.signal.aborted) controller.abort();
+    await pollPromise;
+    try {
+      await conn.unlock(lockId);
+    } catch {
+      // Connection may already be closed; the advisory lock is released
+      // server-side when the session ends, so this failure is safe to ignore.
+    }
+  };
+
+  return {
+    isStillWriter: () => writer && !controller.signal.aborted,
+    signal: controller.signal,
+    stop,
+  };
 }

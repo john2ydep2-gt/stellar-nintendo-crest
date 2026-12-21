@@ -23,6 +23,16 @@ async function ensureMigrationsTable(client) {
   `);
 }
 
+async function ensureLedgerHashesTable(client) {
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS ledger_hashes (
+      ledger_sequence BIGINT PRIMARY KEY,
+      hash TEXT NOT NULL,
+      parent_hash TEXT
+    )
+  `);
+}
+
 async function getAppliedVersions(client) {
   const { rows } = await client.query('SELECT version FROM schema_migrations ORDER BY version');
   return rows.map((row) => row.version);
@@ -39,6 +49,7 @@ async function withLock(client, fn) {
 
 async function up(client) {
   await ensureMigrationsTable(client);
+  await ensureLedgerHashesTable(client);
   const applied = new Set(await getAppliedVersions(client));
   const files = listMigrationFiles();
   const pending = files.filter((file) => !applied.has(file));

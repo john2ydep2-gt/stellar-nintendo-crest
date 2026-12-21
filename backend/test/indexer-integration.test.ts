@@ -3,6 +3,14 @@ import { handleBetPlaced, type BetPlacedEvent, type BetRow, type MarketTotals } 
 import { EventRouter } from "../src/indexer/event-router";
 import type { RawContractEvent } from "../src/indexer/event-schema";
 import { parseScValTopics } from "../src/indexer/scval-parser";
+import {
+  backoffMs,
+  MAX_RETRIES,
+  retryDeadLetters,
+  type DlqEvent,
+  type DlqStore,
+} from "../src/indexer/dlq-retry";
+import { runAsSingleWriter, type LockConnection } from "../src/indexer/single-writer-lock";
 
 /** In-memory store that behaves like the transactional PostgreSQL store. */
 function memoryStore() {
@@ -161,5 +169,160 @@ describe("ScVal topic parsing", () => {
     expect(topics).toEqual([null]);
     expect(errors).toHaveLength(1);
     expect(errors[0]).toMatchObject({ raw: "0xdeadbeef" });
+  });
+});
+
+describe("DLQ retry backoff", () => {
+  it("follows the exponential backoff schedule", () => {
+    expect([0, 1, 2, 3, 4].map(backoffMs)).toEqual([
+      30_000, 60_000, 120_000, 240_000, 480_000,
+    ]);
+  });
+
+  function fakeStore(events: DlqEvent[]) {
+    const handled: string[] = [];
+    const permanent: string[] = [];
+    const scheduled: Array<{ id: string; retryCount: number }> = [];
+    const store: DlqStore = {
+      recordFailure: async () => events[0],
+      pendingRetries: async () => events.filter((e) => e.status === "pending"),
+      markHandled: async (id) => {
+        handled.push(id);
+      },
+      markPermanent: async (id) => {
+        permanent.push(id);
+      },
+      scheduleRetry: async (id, retryCount) => {
+        scheduled.push({ id, retryCount });
+      },
+    };
+    return { store, handled, permanent, scheduled };
+  }
+
+  const makeEvent = (overrides: Partial<DlqEvent> = {}): DlqEvent => ({
+    id: "evt-1",
+    eventType: "bet_placed",
+    payload: {},
+    retryCount: 0,
+    status: "pending",
+    nextRetryAt: new Date(0),
+    lastError: null,
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+    ...overrides,
+  });
+
+  it("schedules a retry with backoff when the handler fails", async () => {
+    const { store, scheduled, handled } = fakeStore([makeEvent()]);
+    await retryDeadLetters(store, async () => {
+      throw new Error("boom");
+    });
+    expect(scheduled).toEqual([{ id: "evt-1", retryCount: 0 }]);
+    expect(handled).toEqual([]);
+  });
+
+  it("marks events handled when the handler succeeds", async () => {
+    const { store, handled, scheduled } = fakeStore([makeEvent()]);
+    await retryDeadLetters(store, async () => {});
+    expect(handled).toEqual(["evt-1"]);
+    expect(scheduled).toEqual([]);
+  });
+
+  it("marks events permanent after MAX_RETRIES", async () => {
+    const { store, permanent, scheduled } = fakeStore([
+      makeEvent({ retryCount: MAX_RETRIES }),
+    ]);
+    await retryDeadLetters(store, async () => {
+      throw new Error("still failing");
+    });
+    expect(permanent).toEqual(["evt-1"]);
+    expect(scheduled).toEqual([]);
+  });
+});
+
+describe("single-writer advisory lock heartbeat", () => {
+  function fakeConn(overrides: Partial<LockConnection> = {}) {
+    let disconnectCb: (() => void) | undefined;
+    let locked = false;
+    const conn: LockConnection = {
+      lock: async () => {
+        locked = true;
+        return true;
+      },
+      unlock: async () => {
+        locked = false;
+      },
+      ping: async () => {},
+      onDisconnect: (cb) => {
+        disconnectCb = cb;
+      },
+      ...overrides,
+    };
+    return {
+      conn,
+      isLocked: () => locked,
+      emitDisconnect: () => disconnectCb?.(),
+    };
+  }
+
+  it("flips isStillWriter to false and aborts the poll loop when the session drops", async () => {
+    const { conn, emitDisconnect } = fakeConn();
+    let aborted = false;
+    const handle = await runAsSingleWriter(
+      conn,
+      42,
+      async (signal) => {
+        signal.addEventListener("abort", () => {
+          aborted = true;
+        });
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve());
+        });
+      },
+      { heartbeatMs: 10 },
+    );
+
+    expect(handle.isStillWriter()).toBe(true);
+    emitDisconnect();
+    expect(handle.isStillWriter()).toBe(false);
+    expect(handle.signal.aborted).toBe(true);
+    expect(aborted).toBe(true);
+    await handle.stop();
+  });
+
+  it("flips isStillWriter to false when a heartbeat ping fails", async () => {
+    let failPing = false;
+    const { conn } = fakeConn({
+      ping: async () => {
+        if (failPing) throw new Error("connection terminated");
+      },
+    });
+    const handle = await runAsSingleWriter(
+      conn,
+      42,
+      async (signal) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve());
+        });
+      },
+      { heartbeatMs: 10 },
+    );
+
+    expect(handle.isStillWriter()).toBe(true);
+    failPing = true;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(handle.isStillWriter()).toBe(false);
+    expect(handle.signal.aborted).toBe(true);
+    await handle.stop();
+  });
+
+  it("tolerates unlock failures when the connection is already closed", async () => {
+    const { conn } = fakeConn({
+      unlock: async () => {
+        throw new Error("connection already closed");
+      },
+    });
+    const handle = await runAsSingleWriter(conn, 42, async () => {}, { heartbeatMs: 10 });
+    await expect(handle.stop()).resolves.toBeUndefined();
   });
 });
