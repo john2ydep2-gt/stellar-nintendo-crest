@@ -48,45 +48,18 @@ export const metadata: Metadata = {
   },
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
   // Read the per-request nonce injected by middleware.ts so we can stamp it
   // onto any server-rendered inline <script> blocks (e.g. Next.js bootstrap).
-  const headersList = headers();
+  const headersList = await headers();
   const nonce = headersList.get("x-nonce") ?? undefined;
 
   return (
     <html lang="en" className={`dark ${inter.variable} ${spaceGrotesk.variable}`}>
-      <head>
-        {/*
-          Subresource Integrity for the Google Fonts stylesheet.
-          The @import in globals.css is replaced by an explicit <link> here so
-          we can attach an integrity hash and crossOrigin attribute, meeting the
-          SRI acceptance criterion (issue #289).
-
-          Hash generated from: https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap
-          Re-generate after any font family / weight change:
-            curl -s "https://fonts.googleapis.com/css2?..." | openssl dgst -sha384 -binary | openssl base64
-        */}
-        <link
-          rel="preconnect"
-          href="https://fonts.googleapis.com"
-          crossOrigin="anonymous"
-        />
-        <link
-          rel="preconnect"
-          href="https://fonts.gstatic.com"
-          crossOrigin="anonymous"
-        />
-        <link
-          rel="stylesheet"
-          href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap"
-          crossOrigin="anonymous"
-        />
-      </head>
       <body
         className="min-h-screen flex flex-col bg-surface text-slate-100 antialiased"
         // Forward nonce to Providers so any <Script> tags they render can use it.
