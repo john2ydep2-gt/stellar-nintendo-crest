@@ -24,13 +24,20 @@ export const CHECKPOINT_EVERY = 100;
 /** Number of retry attempts allowed to resolve a missed ledger sequence before alerting. */
 export const MAX_GAP_RETRIES = 3;
 
+/** Base delay (ms) for exponential backoff between gap-resolution retries. */
+export const GAP_RETRY_BASE_DELAY_MS = 500;
+
 export interface BackfillOptions {
   fromLedger: number;
   /** Inclusive upper bound; when omitted the runner catches up to the chain tip. */
   toLedger?: number;
+  /** Number of ledgers processed per checkpoint flush. */
+  batchSize?: number;
+  /** When true, fetch and validate events without dispatching or persisting checkpoints. */
+  dryRun?: boolean;
 }
 
-/** Reads `--from-ledger <N>` and optional `--to-ledger <M>` from the argument list. */
+/** Reads `--from-ledger <N>`, optional `--to-ledger <M>`, `--batch-size <B>` and `--dry-run`. */
 export function parseBackfillArgs(argv: string[]): BackfillOptions {
   const read = (flag: string): number => {
     const i = argv.indexOf(flag);
@@ -49,7 +56,13 @@ export function parseBackfillArgs(argv: string[]): BackfillOptions {
   if (toLedger !== undefined && fromLedger > toLedger) {
     throw new Error("--from-ledger must not be greater than --to-ledger");
   }
-  return { fromLedger, toLedger };
+  const hasBatchSize = argv.includes("--batch-size");
+  const batchSize = hasBatchSize ? read("--batch-size") : undefined;
+  if (batchSize !== undefined && batchSize < 1) {
+    throw new Error("--batch-size must be a positive integer");
+  }
+  const dryRun = argv.includes("--dry-run");
+  return { fromLedger, toLedger, batchSize, dryRun };
 }
 
 export interface BackfillDeps {
@@ -82,8 +95,8 @@ async function ingestLedger(
 
 /**
  * Resolves a missed ledger sequence by fetching it immediately, retrying up to
- * `MAX_GAP_RETRIES` times. Returns the updated cursor, or throws after logging a critical
- * alert when the gap cannot be resolved.
+ * `MAX_GAP_RETRIES` times with exponential backoff and jitter. Returns the updated cursor,
+ * or throws after logging a critical alert when the gap cannot be resolved.
  */
 async function resolveGap(
   ledger: number,
@@ -97,6 +110,12 @@ async function resolveGap(
       return await ingestLedger(ledger, deps, cursor);
     } catch (error) {
       lastError = error;
+      if (attempt < MAX_GAP_RETRIES) {
+        const base = GAP_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1);
+        const delay = base + Math.floor(Math.random() * base);
+        deps.progress(`sequence gap: retrying ledger ${ledger} in ${delay}ms`);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
     }
   }
   console.error(
@@ -119,6 +138,8 @@ export async function runBackfill(options: BackfillOptions, deps: BackfillDeps):
   const start = saved !== undefined && saved.ledger >= options.fromLedger ? saved.ledger + 1 : options.fromLedger;
   const toLedger = options.toLedger ?? (await deps.getChainTip());
   const total = toLedger - start + 1;
+  const batchSize = options.batchSize ?? CHECKPOINT_EVERY;
+  const dryRun = options.dryRun === true;
   let last = start - 1;
   let cursor = saved !== undefined && saved.ledger >= options.fromLedger ? saved.cursor : undefined;
 
@@ -131,13 +152,51 @@ export async function runBackfill(options: BackfillOptions, deps: BackfillDeps):
       }
     }
 
-    cursor = await ingestLedger(ledger, deps, cursor);
+    let events: RawContractEvent[];
+    try {
+      events = await deps.fetchLedgerEvents(ledger);
+    } catch (error) {
+      // RPC error while fetching this ledger: treat it as a gap and retry with backoff.
+      cursor = await resolveGap(ledger, deps, cursor);
+      last = ledger;
+      events = [];
+      if (!dryRun) {
+        const done = ledger - start + 1;
+        if (done % batchSize === 0 || ledger === toLedger) {
+          await deps.saveCheckpoint(ledger, cursor);
+          deps.progress(`backfill ${done}/${total} ledgers (ledger ${ledger})`);
+        }
+      }
+      continue;
+    }
+
+    // Detect gaps inside the returned event stream: event ledgers must be contiguous.
+    let expectedLedger = ledger;
+    for (const event of events) {
+      const eventLedger = event.ledger;
+      if (typeof eventLedger === "number" && eventLedger > expectedLedger) {
+        for (let missed = expectedLedger; missed < eventLedger; missed++) {
+          cursor = await resolveGap(missed, deps, cursor);
+          last = missed;
+        }
+        expectedLedger = eventLedger;
+      }
+      if (!dryRun) {
+        await deps.router.dispatchContractEvent(event);
+      }
+      cursor = event.cursor ?? cursor;
+      if (typeof eventLedger === "number" && eventLedger >= expectedLedger) {
+        expectedLedger = eventLedger + 1;
+      }
+    }
     last = ledger;
 
-    const done = ledger - start + 1;
-    if (done % CHECKPOINT_EVERY === 0 || ledger === toLedger) {
-      await deps.saveCheckpoint(ledger, cursor);
-      deps.progress(`backfill ${done}/${total} ledgers (ledger ${ledger})`);
+    if (!dryRun) {
+      const done = ledger - start + 1;
+      if (done % batchSize === 0 || ledger === toLedger) {
+        await deps.saveCheckpoint(ledger, cursor);
+        deps.progress(`backfill ${done}/${total} ledgers (ledger ${ledger})`);
+      }
     }
   }
   return last;

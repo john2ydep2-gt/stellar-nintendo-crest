@@ -33,8 +33,22 @@ function computeBackoff(attempt: number): number {
   return Math.max(0, Math.min(base + jitter, MAX_BACKOFF_MS));
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export class LedgerPoller {
@@ -42,6 +56,7 @@ export class LedgerPoller {
   private readonly config: PollerConfig;
   private running = false;
   private lastLedger: number;
+  private readonly abortController = new AbortController();
 
   constructor(config: PollerConfig) {
     this.config = config;
@@ -64,11 +79,20 @@ export class LedgerPoller {
         }
 
         if (latest.sequence > this.lastLedger) {
-          await this.config.onLedger(latest);
-          this.lastLedger = latest.sequence;
+          for (
+            let sequence = this.lastLedger + 1;
+            sequence <= latest.sequence && this.running;
+            sequence += 1
+          ) {
+            await this.config.onLedger({
+              ...latest,
+              sequence,
+            });
+            this.lastLedger = sequence;
+          }
         }
 
-        await sleep(this.config.pollIntervalMs);
+        await sleep(this.config.pollIntervalMs, this.abortController.signal);
       } catch (error) {
         if (!this.running) break;
 
@@ -88,12 +112,13 @@ export class LedgerPoller {
           error: error instanceof Error ? error.message : String(error),
         });
 
-        await sleep(backoffMs);
+        await sleep(backoffMs, this.abortController.signal);
       }
     }
   }
 
   stop(): void {
     this.running = false;
+    this.abortController.abort();
   }
 }
