@@ -14,6 +14,8 @@ provider "cloudflare" {
   api_token = var.cloudflare_api_token
 }
 
+# ── Variables ──────────────────────────────────────────────────────────────────
+
 # ── 1. WAF Custom Rule — block known malicious user agents ──────────────────
 #
 # Acceptance criterion: "Block known malicious user agents and tor exit nodes
