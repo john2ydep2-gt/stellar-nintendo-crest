@@ -10,8 +10,20 @@
 
 const DEFAULT_TIMEOUT_MS = 5000;
 
+const NETWORK_DEFAULTS = {
+  mainnet: {
+    horizonUrl: 'https://horizon.stellar.org',
+    rpcUrl: 'https://soroban-rpc.stellar.org',
+  },
+  testnet: {
+    horizonUrl: 'https://horizon-testnet.stellar.org',
+    rpcUrl: 'https://soroban-testnet.stellar.org',
+  },
+};
+
 const COMPONENT_IDS = {
   HORIZON_RPC: 'stellar-horizon-rpc',
+  SOROBAN_RPC: 'soroban-rpc',
   INDEXER: 'chain-indexer',
   ORACLE_RESOLVERS: 'optimistic-oracle-resolvers',
   REST_API: 'backend-rest-api',
@@ -37,9 +49,12 @@ function nowIso() {
 
 function resolveConfig(env) {
   const source = env || process.env || {};
+  const network = String(source.STELLAR_NETWORK || 'mainnet').toLowerCase() === 'testnet' ? 'testnet' : 'mainnet';
+  const defaults = NETWORK_DEFAULTS[network];
   return {
-    horizonUrl: source.STELLAR_HORIZON_URL || 'https://horizon.stellar.org',
-    rpcUrl: source.STELLAR_RPC_URL || 'https://soroban-testnet.stellar.org',
+    network,
+    horizonUrl: source.STELLAR_HORIZON_URL || defaults.horizonUrl,
+    rpcUrl: source.STELLAR_RPC_URL || defaults.rpcUrl,
     indexerUrl: source.INDEXER_HEALTH_URL || 'http://localhost:4001/health',
     oracleUrl: source.ORACLE_HEALTH_URL || 'http://localhost:4002/health',
     apiUrl: source.API_HEALTH_URL || 'http://localhost:3000/health',
@@ -49,15 +64,17 @@ function resolveConfig(env) {
   };
 }
 
-async function timedFetch(url, timeoutMs) {
+async function timedFetch(url, timeoutMs, options) {
+  const opts = options || {};
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   const startedAt = Date.now();
 
   try {
     const response = await fetch(url, {
-      method: 'GET',
-      headers: { accept: 'application/json' },
+      method: opts.method || 'GET',
+      headers: opts.headers || { accept: 'application/json' },
+      body: opts.body,
       signal: controller ? controller.signal : undefined,
     });
     const latencyMs = Date.now() - startedAt;
@@ -98,30 +115,56 @@ function statusFromLatency(result, latencyDegradedMs) {
 }
 
 async function probeHorizonRpc(config) {
-  const [horizon, rpc] = await Promise.all([
-    timedFetch(`${config.horizonUrl.replace(/\/$/, '')}/`, config.timeoutMs),
-    timedFetch(config.rpcUrl, config.timeoutMs),
-  ]);
+  const horizon = await timedFetch(`${config.horizonUrl.replace(/\/$/, '')}/`, config.timeoutMs);
+  const status = statusFromLatency(horizon, config.latencyDegradedMs);
 
-  const horizonStatus = statusFromLatency(horizon, config.latencyDegradedMs);
-  const rpcStatus = statusFromLatency(rpc, config.latencyDegradedMs);
-  const status = STATUS_RANK[horizonStatus] >= STATUS_RANK[rpcStatus] ? horizonStatus : rpcStatus;
-
-  return component(COMPONENT_IDS.HORIZON_RPC, 'Stellar Horizon / RPC Node', status, {
-    latencyMs: Math.max(horizon.latencyMs, rpc.latencyMs),
+  return component(COMPONENT_IDS.HORIZON_RPC, 'Stellar Horizon', status, {
+    latencyMs: horizon.latencyMs,
     metrics: {
       horizonLatencyMs: horizon.latencyMs,
       horizonStatusCode: horizon.statusCode,
-      rpcLatencyMs: rpc.latencyMs,
-      rpcStatusCode: rpc.statusCode,
+    },
+  });
+}
+
+async function probeSorobanRpc(config) {
+  const result = await timedFetch(config.rpcUrl, config.timeoutMs, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getHealth' }),
+  });
+
+  const rpcHealth = result.body && result.body.result ? result.body.result.status : null;
+  let status = statusFromLatency(result, config.latencyDegradedMs);
+  if (status === STATUS.OPERATIONAL && rpcHealth && rpcHealth !== 'healthy') {
+    status = STATUS.DEGRADED;
+  }
+
+  return component(COMPONENT_IDS.SOROBAN_RPC, 'Soroban RPC', status, {
+    latencyMs: result.latencyMs,
+    metrics: {
+      rpcLatencyMs: result.latencyMs,
+      rpcStatusCode: result.statusCode,
+      rpcHealth,
     },
   });
 }
 
 async function probeIndexer(config) {
   const result = await timedFetch(config.indexerUrl, config.timeoutMs);
+  const body = result.body || {};
   const lagSeconds =
-    result.body && typeof result.body.lagSeconds === 'number' ? result.body.lagSeconds : null;
+    typeof body.lagSeconds === 'number'
+      ? body.lagSeconds
+      : typeof body.indexerLagSeconds === 'number'
+        ? body.indexerLagSeconds
+        : null;
+  const lagLedgers =
+    typeof body.indexerLagLedgers === 'number'
+      ? body.indexerLagLedgers
+      : typeof body.lagLedgers === 'number'
+        ? body.lagLedgers
+        : null;
 
   let status = statusFromLatency(result, config.latencyDegradedMs);
   if (status === STATUS.OPERATIONAL && lagSeconds !== null && lagSeconds > config.indexerLagThresholdSeconds) {
@@ -132,6 +175,7 @@ async function probeIndexer(config) {
     latencyMs: result.latencyMs,
     metrics: {
       indexerLagSeconds: lagSeconds,
+      indexerLagLedgers: lagLedgers,
       lagThresholdSeconds: config.indexerLagThresholdSeconds,
       statusCode: result.statusCode,
     },
@@ -177,6 +221,7 @@ async function collectStatus(env) {
   const config = resolveConfig(env);
   const components = await Promise.all([
     probeHorizonRpc(config),
+    probeSorobanRpc(config),
     probeIndexer(config),
     probeOracleResolvers(config),
     probeRestApi(config),
@@ -194,6 +239,7 @@ module.exports = {
   STATUS,
   collectStatus,
   probeHorizonRpc,
+  probeSorobanRpc,
   probeIndexer,
   probeOracleResolvers,
   probeRestApi,
