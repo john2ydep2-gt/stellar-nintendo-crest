@@ -35,14 +35,18 @@ export default function Toast({ message, type, onDismiss, duration = 5000 }: Toa
   }, [duration, onDismiss]);
 
   const { bg, icon: Icon } = CONFIG[type];
+  const isError = type === "error";
 
   return (
     <div
+      role={isError ? "alert" : "status"}
+      aria-live={isError ? "assertive" : "polite"}
+      aria-atomic="true"
       className={`max-w-sm w-full px-4 py-3 rounded-xl border shadow-xl shadow-black/30 backdrop-blur-sm flex items-center gap-3 transition-all duration-300 ${bg} ${
         visible ? "translate-x-0 opacity-100" : "translate-x-8 opacity-0"
       }`}
     >
-      <Icon className="w-5 h-5 shrink-0" />
+      <Icon className="w-5 h-5 shrink-0" aria-hidden="true" />
       <span className="text-sm flex-1">{message}</span>
       <button
         onClick={() => {
@@ -50,9 +54,9 @@ export default function Toast({ message, type, onDismiss, duration = 5000 }: Toa
           setTimeout(onDismiss, 300);
         }}
         className="p-1 rounded-lg opacity-60 hover:opacity-100 transition-opacity"
-        aria-label="Dismiss"
+        aria-label="Dismiss notification"
       >
-        <FiX className="w-4 h-4" />
+        <FiX className="w-4 h-4" aria-hidden="true" />
       </button>
     </div>
   );
