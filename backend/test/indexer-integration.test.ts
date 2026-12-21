@@ -12,6 +12,8 @@ import {
 } from "../src/indexer/dlq-retry";
 import { runAsSingleWriter, type LockConnection } from "../src/indexer/single-writer-lock";
 import { backfill, parseBackfillArgs, resolveGap } from "../src/indexer/backfill";
+import { publishCommittedEvent, channelFor, wsMarketChannelFor } from "../src/indexer/redis-publish";
+import * as cache from "../src/indexer/cache";
 
 /** In-memory store that behaves like the transactional PostgreSQL store. */
 function memoryStore() {
@@ -462,5 +464,52 @@ describe("backfill gap detection and backoff", () => {
     const parsed = parseBackfillArgs(["--batch-size", "250", "--dry-run"]);
     expect(parsed.batchSize).toBe(250);
     expect(parsed.dryRun).toBe(true);
+describe("redis publish fan-out", () => {
+  it("serializes bigint state and publishes to topic and market channels", async () => {
+    const publish = vi.fn().mockResolvedValue(1);
+    const redis = { publish } as any;
+    const invalidateSpy = vi.spyOn(cache, "invalidateMarketStats").mockResolvedValue(undefined);
+
+    await publishCommittedEvent(redis, {
+      type: "bet_placed",
+      topic: "bet_placed",
+      marketId: 7,
+      state: { grossAmount: 100n, totalYes: 100n, totalNo: 50n },
+    });
+
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(publish).toHaveBeenNthCalledWith(
+      1,
+      channelFor("bet_placed"),
+      expect.any(String),
+    );
+    expect(publish).toHaveBeenNthCalledWith(
+      2,
+      wsMarketChannelFor(7),
+      expect.any(String),
+    );
+    const payload = JSON.parse(publish.mock.calls[0][1]);
+    expect(payload.state).toEqual({ grossAmount: "100", totalYes: "100", totalNo: "50" });
+    expect(invalidateSpy).toHaveBeenCalledWith(7);
+
+    invalidateSpy.mockRestore();
+  });
+
+  it("does not fan out non-broadcast event types", async () => {
+    const publish = vi.fn().mockResolvedValue(1);
+    const redis = { publish } as any;
+    const invalidateSpy = vi.spyOn(cache, "invalidateMarketStats").mockResolvedValue(undefined);
+
+    await publishCommittedEvent(redis, {
+      type: "internal_sync",
+      topic: "internal_sync",
+      marketId: 7,
+    });
+
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledWith(channelFor("internal_sync"), expect.any(String));
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    invalidateSpy.mockRestore();
   });
 });
