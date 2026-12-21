@@ -3,11 +3,15 @@ const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
 const { Keypair, Networks, TransactionBuilder, Transaction, Operation, Account, BASE_FEE } = require('@stellar/stellar-sdk');
+const { logger } = require('./lib/logger');
 
 const app = express();
 
 const ORACLE_HMAC_SECRET = process.env.ORACLE_HMAC_SECRET || '';
 const ORACLE_TIMESTAMP_TOLERANCE_SECONDS = 300;
+
+// Validated X-Request-Id: 1-128 chars of URL-safe characters.
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
 const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || 'https://app.example.com,https://www.example.com')
   .split(',')
@@ -82,6 +86,34 @@ function sanitizeDisplayName(name) {
 
   return normalized;
 }
+
+// Request correlation + structured access logging middleware.
+app.use((req, res, next) => {
+  const incoming = req.headers['x-request-id'];
+  const requestId =
+    typeof incoming === 'string' && REQUEST_ID_PATTERN.test(incoming)
+      ? incoming
+      : crypto.randomUUID();
+
+  req.id = requestId;
+  res.setHeader('X-Request-Id', requestId);
+
+  const start = process.hrtime.bigint();
+
+  res.on('finish', () => {
+    const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
+    const routePattern = req.route && req.route.path ? `${req.baseUrl || ''}${req.route.path}` : req.path;
+    logger.info('request completed', {
+      requestId,
+      method: req.method,
+      route: routePattern,
+      status: res.statusCode,
+      durationMs: Math.round(durationMs * 1000) / 1000,
+    });
+  });
+
+  next();
+});
 
 app.use(
   helmet({
