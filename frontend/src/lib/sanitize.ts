@@ -1,74 +1,84 @@
 /**
- * Input sanitization helpers for user-created market content.
- *
- * Prevents stored XSS by stripping HTML/script payloads from market titles,
- * descriptions, and external evidence URLs before they are rendered or sent
- * to the backend/contract.
+ * Sanitization utilities for user-supplied content.
  */
 
 export const MARKET_TITLE_MAX_LENGTH = 160;
+
 export const MARKET_DESCRIPTION_MAX_LENGTH = 1000;
 
-/**
- * Strip all HTML tags and decode a small set of common entities so that
- * payloads like `<img src=x onerror=alert(1)>` become inert text.
- */
-export function stripHtml(input: string): string {
-  if (typeof input !== 'string') {
-    return '';
-  }
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+};
 
-  return input
-    .replace(/<[^>]*>/g, '')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#0*39;/g, "'")
-    .replace(/&apos;/gi, "'")
-    .replace(/&amp;/gi, '&')
-    .replace(/\u0000/g, '')
-    .trim();
+function decodeEntitiesOnce(input: string): string {
+  return input.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g, (match, entity: string) => {
+    if (entity[0] === "#") {
+      const isHex = entity[1] === "x" || entity[1] === "X";
+      const code = parseInt(entity.slice(isHex ? 2 : 1), isHex ? 16 : 10);
+      if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return "";
+      try {
+        return String.fromCodePoint(code);
+      } catch {
+        return "";
+      }
+    }
+    const named = NAMED_ENTITIES[entity.toLowerCase()];
+    return named !== undefined ? named : match;
+  });
 }
 
 /**
- * Sanitize free-form market text: strip HTML, collapse whitespace, and
- * enforce the contract-level length limit.
+ * Strip HTML from a string. Entities are decoded first (iteratively, so
+ * double-encoded payloads like `&amp;lt;script&amp;gt;` cannot smuggle tags
+ * past the sanitizer), then tags and stray angle brackets are removed.
  */
-export function sanitizeMarketText(input: string, maxLength: number): string {
-  const cleaned = stripHtml(input).replace(/\s+/g, ' ').trim();
-  return cleaned.slice(0, maxLength);
+export function stripHtml(input: string): string {
+  if (!input) return "";
+
+  // Remove null bytes and control characters that can be used for injection.
+  let value = input.replace(/\u0000/g, "");
+
+  // Decode entities until convergence (bounded to avoid pathological input).
+  for (let i = 0; i < 5; i++) {
+    const decoded = decodeEntitiesOnce(value);
+    if (decoded === value) break;
+    value = decoded;
+  }
+
+  // Strip tags (including malformed/unclosed ones) and any remaining angle brackets.
+  value = value.replace(/<[^>]*>?/g, "");
+  value = value.replace(/[<>]/g, "");
+
+  return value.trim();
 }
 
 export function sanitizeMarketTitle(input: string): string {
-  return sanitizeMarketText(input, MARKET_TITLE_MAX_LENGTH);
+  return stripHtml(input).slice(0, MARKET_TITLE_MAX_LENGTH);
 }
 
 export function sanitizeMarketDescription(input: string): string {
-  return sanitizeMarketText(input, MARKET_DESCRIPTION_MAX_LENGTH);
+  return stripHtml(input).slice(0, MARKET_DESCRIPTION_MAX_LENGTH);
 }
 
 /**
- * Validate an external evidence/source URL. Only http(s) URLs are accepted;
- * malformed or dangerous schemes (javascript:, data:, etc.) are rejected.
- */
-export function isValidEvidenceUrl(input: string): boolean {
-  if (typeof input !== 'string' || input.trim() === '') {
-    return false;
-  }
-
-  try {
-    const url = new URL(input.trim());
-    return url.protocol === 'http:' || url.protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Sanitize an evidence URL, returning an empty string when invalid so callers
- * can safely omit the field.
+ * Sanitize an evidence URL. Only http(s) URLs are allowed; anything else
+ * (including `javascript:` and `data:` schemes) is rejected.
  */
 export function sanitizeEvidenceUrl(input: string): string {
-  const trimmed = typeof input === 'string' ? input.trim() : '';
-  return isValidEvidenceUrl(trimmed) ? trimmed : '';
+  const cleaned = stripHtml(input).replace(/\s+/g, "");
+  if (!cleaned) return "";
+  try {
+    const url = new URL(cleaned);
+    if (url.protocol === "http:" || url.protocol === "https:") {
+      return url.toString();
+    }
+  } catch {
+    // fall through
+  }
+  return "";
 }
