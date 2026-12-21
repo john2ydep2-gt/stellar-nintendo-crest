@@ -14,6 +14,7 @@ import { runAsSingleWriter, type LockConnection } from "../src/indexer/single-wr
 import { backfill, parseBackfillArgs, resolveGap } from "../src/indexer/backfill";
 import { publishCommittedEvent, channelFor, wsMarketChannelFor } from "../src/indexer/redis-publish";
 import * as cache from "../src/indexer/cache";
+import { RpcRetry, parseRpcUrls } from "../src/indexer/rpc-retry";
 
 /** In-memory store that behaves like the transactional PostgreSQL store. */
 function memoryStore() {
@@ -511,5 +512,77 @@ describe("redis publish fan-out", () => {
     expect(invalidateSpy).not.toHaveBeenCalled();
 
     invalidateSpy.mockRestore();
+describe("Soroban RPC endpoint failover", () => {
+  const primary = "https://rpc-primary.example";
+  const secondary = "https://rpc-secondary.example";
+
+  it("parses comma-separated SOROBAN_RPC_URLS and keeps single rpcUrl compatibility", () => {
+    expect(parseRpcUrls(`${primary}, ${secondary}`)).toEqual([primary, secondary]);
+    expect(parseRpcUrls(primary)).toEqual([primary]);
+  });
+
+  it("fails over to the secondary endpoint within 3 attempts on sustained 503s", async () => {
+    const calls: string[] = [];
+    const retry = new RpcRetry({
+      urls: [primary, secondary],
+      maxAttempts: 3,
+      sleep: async () => {},
+      fetch: async (url) => {
+        calls.push(url);
+        if (url === primary) return new Response(null, { status: 503 });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { status: "healthy" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const result = await retry.call("getHealth", []);
+    expect(result).toEqual({ status: "healthy" });
+    expect(calls).toContain(secondary);
+    expect(calls.length).toBeLessThanOrEqual(3);
+  });
+
+  it("quarantines a failing endpoint and recovers it after cooldown when getHealth succeeds", async () => {
+    let now = 0;
+    let primaryHealthy = false;
+    const retry = new RpcRetry({
+      urls: [primary, secondary],
+      maxAttempts: 3,
+      cooldownMs: 60_000,
+      now: () => now,
+      sleep: async () => {},
+      fetch: async (url) => {
+        if (url === primary && !primaryHealthy) return new Response(null, { status: 503 });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { status: "healthy" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    await retry.call("getHealth", []);
+    expect(retry.getActiveEndpoint()).toBe(secondary);
+
+    primaryHealthy = true;
+    now = 60_001;
+    await retry.call("getHealth", []);
+    expect(retry.getActiveEndpoint()).toBe(primary);
+  });
+
+  it("backs off when all endpoints are down", async () => {
+    let attempts = 0;
+    const retry = new RpcRetry({
+      urls: [primary, secondary],
+      maxAttempts: 3,
+      sleep: async () => {},
+      fetch: async () => {
+        attempts += 1;
+        return new Response(null, { status: 503 });
+      },
+    });
+
+    await expect(retry.call("getHealth", [])).rejects.toThrow();
+    expect(attempts).toBe(3);
   });
 });

@@ -309,6 +309,72 @@ export function toSecurityAuditRow(
     ledgerSequence,
     eventHash: deriveEventHash(event),
   };
+ * SEP-41 token circulation counters (#441). Tracks cumulative minted/burned/transferred amounts
+ * per token contract so the indexer `/metrics` endpoint can expose circulation gauges.
+ */
+export interface TokenCirculation {
+  minted: bigint;
+  burned: bigint;
+  transferred: bigint;
+}
+
+const tokenCirculation = new Map<string, TokenCirculation>();
+
+function getCirculation(token: string): TokenCirculation {
+  let entry = tokenCirculation.get(token);
+  if (!entry) {
+    entry = { minted: 0n, burned: 0n, transferred: 0n };
+    tokenCirculation.set(token, entry);
+  }
+  return entry;
+}
+
+/**
+ * Records a SEP-41 `mint`/`burn`/`transfer` event into the circulation counters (#441).
+ * Returns `true` when the event was a recognized token event and was applied.
+ */
+export function recordTokenEvent(event: RawContractEvent): boolean {
+  const payload = event.data as Record<string, unknown> | null | undefined;
+  if (!payload || typeof payload !== "object") {
+    return false;
+  }
+  const token =
+    typeof payload.token === "string" && payload.token.length > 0
+      ? payload.token
+      : typeof payload.contractId === "string" && payload.contractId.length > 0
+        ? payload.contractId
+        : null;
+  if (!token) {
+    return false;
+  }
+  const amount = toNonNegativeBigInt(payload.amount);
+  if (amount === null) {
+    return false;
+  }
+  const topic = event.topic.toLowerCase();
+  const entry = getCirculation(token);
+  if (topic.endsWith("mint")) {
+    entry.minted += amount;
+    return true;
+  }
+  if (topic.endsWith("burn")) {
+    entry.burned += amount;
+    return true;
+  }
+  if (topic.endsWith("transfer")) {
+    entry.transferred += amount;
+    return true;
+  }
+  return false;
+}
+
+/** Returns a snapshot of all token circulation counters (#441). */
+export function getTokenCirculationSnapshot(): Record<string, TokenCirculation> {
+  const snapshot: Record<string, TokenCirculation> = {};
+  for (const [token, entry] of tokenCirculation) {
+    snapshot[token] = { ...entry };
+  }
+  return snapshot;
 }
 
 export class EventRouter {
