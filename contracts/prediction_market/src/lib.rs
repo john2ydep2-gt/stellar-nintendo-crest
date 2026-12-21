@@ -243,39 +243,77 @@ impl PredictionMarket {
         Self::create_market(env, creator)
     }
 
+    /// Internal helper to apply bet accounting: mutate market and position for a bet.
+    ///
+    /// This helper ensures both `place_bet` and `place_bet_with_slippage` apply
+    /// the same accounting logic, preventing future divergence.
+    ///
+    /// Returns the updated market and position after the bet is recorded.
+    fn apply_bet_accounting(
+        env: &Env,
+        market_id: u64,
+        bettor: &Address,
+        side_yes: bool,
+        amount: i128,
+    ) -> (Market, Position) {
+        let mut market: Market = env
+            .storage()
+            .persistent()
+            .get(&Self::market_key(&env, market_id))
+            .expect("market not found");
+
+        let mut position: Position = env
+            .storage()
+            .persistent()
+            .get(&Self::position_key(&env, market_id, bettor))
+            .unwrap_or(Position { yes: 0, no: 0, claimed: false });
+
+        if side_yes {
+            market.total_yes = market
+                .total_yes
+                .checked_add(amount)
+                .expect("total_yes overflow");
+            position.yes = position
+                .yes
+                .checked_add(amount)
+                .expect("position.yes overflow");
+        } else {
+            market.total_no = market
+                .total_no
+                .checked_add(amount)
+                .expect("total_no overflow");
+            position.no = position
+                .no
+                .checked_add(amount)
+                .expect("position.no overflow");
+        }
+
+        env.storage()
+            .persistent()
+            .set(&Self::market_key(&env, market_id), &market);
+        env.storage()
+            .persistent()
+            .set(&Self::position_key(&env, market_id, bettor), &position);
+
+        (market, position)
+    }
+
     pub fn place_bet(env: Env, bettor: Address, market_id: u64, side_yes: bool, amount: i128) {
         // ── CHECKS ────────────────────────────────────────────────────────────
         bettor.require_auth();
         assert!(amount > 0, "amount must be positive");
-        let mut market: Market = env
+        let market: Market = env
             .storage()
             .persistent()
             .get(&Self::market_key(&env, market_id))
             .expect("market not found");
         assert!(!market.resolved, "market already resolved");
 
-        let mut position: Position = env
-            .storage()
-            .persistent()
-            .get(&Self::position_key(&env, market_id, &bettor))
-            .unwrap_or(Position { yes: 0, no: 0, claimed: false });
-
         // ── EFFECTS — all state mutations before any external call ────────────
-        if side_yes {
-            market.total_yes += amount;
-            position.yes += amount;
-        } else {
-            market.total_no += amount;
-            position.no += amount;
-        }
-
-        env.storage().persistent().set(&Self::market_key(&env, market_id), &market);
-        env.storage()
-            .persistent()
-            .set(&Self::position_key(&env, market_id, &bettor), &position);
+        let market_after = Self::apply_bet_accounting(&env, market_id, &bettor, side_yes, amount);
 
         // ── INTERACTION — external token transfer fires last ──────────────────
-        let token_client = token::Client::new(&env, &market.token);
+        let token_client = token::Client::new(&env, &market_after.0.token);
         token_client.transfer(&bettor, &env.current_contract_address(), &amount);
     }
 
@@ -297,6 +335,12 @@ impl PredictionMarket {
     /// of that side is `(amount * 10_000) / new_pool_total`. If this share is less
     /// than `min_expected_shares` the transaction is reverted — no tokens leave
     /// the bettor's account and the market state is unchanged.
+    ///
+    /// # CEI (Checks-Effects-Interactions) pattern
+    ///
+    /// All slippage checks and market state validation occur before any storage
+    /// updates. All storage mutations complete before the external `token_client.transfer`
+    /// call, ensuring a custom or callback-enabled token cannot observe stale pool state.
     pub fn place_bet_with_slippage(
         env: Env,
         bettor: Address,
@@ -305,6 +349,7 @@ impl PredictionMarket {
         amount: i128,
         min_expected_shares: u32,
     ) {
+        // ── CHECKS ────────────────────────────────────────────────────────────
         bettor.require_auth();
         assert!(amount > 0, "amount must be positive");
 
@@ -319,48 +364,37 @@ impl PredictionMarket {
             "ContractError::InvalidSlippage: slippage tolerance exceeds maximum (5000 bps)"
         );
 
-        let mut market: Market = env
+        let market: Market = env
             .storage()
             .persistent()
             .get(&Self::market_key(&env, market_id))
             .expect("market not found");
         assert!(!market.resolved, "market already resolved");
 
-        // ── Slippage check (pre-transfer) ────────────────────────────────────
+        // ── Slippage check (pure computation, no side effects) ───────────────
         // Compute what the bettor's pool share would be AFTER this bet lands.
         // If it is below their tolerance, revert before any state changes.
         let current_side_pool: i128 = if side_yes { market.total_yes } else { market.total_no };
-        let new_side_pool: i128 = current_side_pool + amount;
+        let new_side_pool: i128 = current_side_pool
+            .checked_add(amount)
+            .expect("new_side_pool overflow");
         // Share in basis points: (amount / new_pool) * 10_000
-        // Using i128 to avoid overflow on large amounts.
-        let acquired_shares_bps: i128 = (amount * 10_000_i128) / new_side_pool;
+        // Using checked arithmetic to prevent overflow on large amounts.
+        let acquired_shares_bps: i128 = amount
+            .checked_mul(10_000_i128)
+            .expect("amount * 10_000 overflow")
+            / new_side_pool;
         assert!(
             acquired_shares_bps >= tolerance_bps as i128,
             "ContractError::SlippageExceeded: acquired pool share is below minimum tolerance"
         );
 
-        // ── Transfer tokens (after slippage check passes) ───────────────────
-        let token_client = token::Client::new(&env, &market.token);
+        // ── EFFECTS — all state mutations before any external call ────────────
+        let market_after = Self::apply_bet_accounting(&env, market_id, &bettor, side_yes, amount);
+
+        // ── INTERACTION — external token transfer fires last ──────────────────
+        let token_client = token::Client::new(&env, &market_after.0.token);
         token_client.transfer(&bettor, &env.current_contract_address(), &amount);
-
-        let mut position: Position = env
-            .storage()
-            .persistent()
-            .get(&Self::position_key(&env, market_id, &bettor))
-            .unwrap_or(Position { yes: 0, no: 0, claimed: false });
-
-        if side_yes {
-            market.total_yes += amount;
-            position.yes += amount;
-        } else {
-            market.total_no += amount;
-            position.no += amount;
-        }
-
-        env.storage().persistent().set(&Self::market_key(&env, market_id), &market);
-        env.storage()
-            .persistent()
-            .set(&Self::position_key(&env, market_id, &bettor), &position);
     }
 
     /// Returns the pool-share (in basis points) a bettor would acquire for
