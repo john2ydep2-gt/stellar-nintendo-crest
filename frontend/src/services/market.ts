@@ -21,6 +21,10 @@ const CACHE_FEES = "accumulated_fees";
 const MARKET_TTL = 30_000;
 const BET_TTL = 15_000;
 
+// ── Batch claim limits ────────────────────────────────────────────────────────
+// Mirrors MAX_BATCH_CLAIM in contracts/prediction_market/src/lib.rs
+const MAX_BATCH_CLAIM = 10;
+
 // ── Stroops conversion ────────────────────────────────────────────────────────
 const STROOPS_PER_XLM = 10_000_000n;
 
@@ -284,7 +288,6 @@ export async function getAccumulatedFees(): Promise<number> {
       []
     );
     const fees = stroopsToXlm(BigInt(raw));
-    // Always set cache, including 0, so we don't re-fetch unnecessarily
     cache.set(CACHE_FEES, fees, MARKET_TTL);
     return fees;
   } catch {
@@ -292,295 +295,85 @@ export async function getAccumulatedFees(): Promise<number> {
   }
 }
 
-/** Fetch the gross bet amount (pre-fee) for a user on a cancelled market. */
-export async function getBetGross(
-  marketId: number,
-  userAddress: string
-): Promise<number> {
-  try {
-    const raw = await simulateTransaction<number | bigint>(
-      getSimulationSource(),
-      MARKET_CONTRACT_ID,
-      "get_bet_gross",
-      [u64Val(marketId), addressVal(userAddress)]
-    );
-    return stroopsToXlm(BigInt(raw));
-  } catch {
-    return 0;
-  }
-}
-
-export async function resolveDisplayNames(
-  addresses: string[]
-): Promise<Map<string, string>> {
-  const nameMap = new Map<string, string>();
-  const tasks = addresses.map((addr) => async () => {
-    try {
-      const name = await getDisplayName(addr);
-      nameMap.set(addr, name || addr);
-    } catch {
-      nameMap.set(addr, addr);
-    }
-  });
-  await batchAll(tasks, 5);
-  return nameMap;
-}
-
 // ── Write functions ───────────────────────────────────────────────────────────
 
-export async function createMarket(
-  publicKey: string,
-  question: string,
-  imageUrl: string,
-  category: MarketCategory,
-  durationSecs: number,
-  signTransaction: (txXdr: string) => Promise<string>,
-  onSimulated?: (result: PreSimulationResult) => Promise<boolean> | boolean
-): Promise<TransactionResult> {
-  const result = await buildAndSendTx(
-    publicKey,
-    MARKET_CONTRACT_ID,
-    "create_market",
-    [
-      addressVal(publicKey),
-      stringVal(question),
-      stringVal(imageUrl),
-      categoryVal(category),
-      u64Val(durationSecs),
-    ],
-    signTransaction,
-    onSimulated
-  );
+export type SignTransactionFn = (
+  txXdr: string,
+  opts?: { networkPassphrase?: string }
+) => Promise<string>;
 
-  if (result.success) {
-    cache.invalidate(CACHE_MARKETS);
-  }
-  return result;
-}
-
-export async function placeBet(
-  publicKey: string,
-  marketId: number,
-  isYes: boolean,
-  amount: number,
-  signTransaction: (txXdr: string) => Promise<string>,
-  minAcceptableOdds?: number,
-  onSimulated?: (result: PreSimulationResult) => Promise<boolean> | boolean
-): Promise<TransactionResult> {
-  const method = minAcceptableOdds !== undefined ? "place_bet_with_slippage" : "place_bet";
-  const args = [
-    addressVal(publicKey),
-    u64Val(marketId),
-    boolVal(isYes),
-    i128Val(xlmToStroops(amount)),
-    ...(minAcceptableOdds !== undefined ? [u32Val(minAcceptableOdds)] : []),
-  ];
-
-  const result = await buildAndSendTx(
-    publicKey,
-    MARKET_CONTRACT_ID,
-    method,
-    args,
-    signTransaction,
-    onSimulated
-  );
-
-  if (result.success) {
-    cache.invalidate(CACHE_MARKETS);
-    cache.invalidate(CACHE_MARKET(marketId));
-    cache.invalidate(CACHE_BET(marketId, publicKey));
-    cache.invalidate(CACHE_BETTORS(marketId));
-    // Invalidate any XLM balance cache so BettingPanel shows updated balance
-    cache.invalidate(`xlm_balance_${publicKey}`);
-  }
-  return result;
-}
-
-export async function finalizeMarket(
-  publicKey: string,
-  marketId: number,
-  signTransaction: (txXdr: string) => Promise<string>,
-  onSimulated?: (result: PreSimulationResult) => Promise<boolean> | boolean
-): Promise<TransactionResult> {
-  const result = await buildAndSendTx(
-    publicKey,
-    MARKET_CONTRACT_ID,
-    "finalize_market",
-    [addressVal(publicKey), u64Val(marketId)],
-    signTransaction,
-    onSimulated
-  );
-
-  if (result.success) {
-    cache.invalidate(CACHE_MARKETS);
-    cache.invalidate(CACHE_MARKET(marketId));
-  }
-  return result;
-}
-
-export async function resolveMarket(
-  publicKey: string,
-  marketId: number,
-  outcome: boolean,
-  signTransaction: (txXdr: string) => Promise<string>,
-  onSimulated?: (result: PreSimulationResult) => Promise<boolean> | boolean
-): Promise<TransactionResult> {
-  const result = await buildAndSendTx(
-    publicKey,
-    MARKET_CONTRACT_ID,
-    "resolve_market",
-    [addressVal(publicKey), u64Val(marketId), boolVal(outcome)],
-    signTransaction,
-    onSimulated
-  );
-
-  if (result.success) {
-    cache.invalidate(CACHE_MARKETS);
-    cache.invalidate(CACHE_MARKET(marketId));
-  }
-  return result;
-}
-
-export async function cancelMarket(
-  publicKey: string,
-  marketId: number,
-  signTransaction: (txXdr: string) => Promise<string>,
-  onSimulated?: (result: PreSimulationResult) => Promise<boolean> | boolean
-): Promise<TransactionResult> {
-  const result = await buildAndSendTx(
-    publicKey,
-    MARKET_CONTRACT_ID,
-    "cancel_market",
-    [addressVal(publicKey), u64Val(marketId)],
-    signTransaction,
-    onSimulated
-  );
-
-  if (result.success) {
-    cache.invalidate(CACHE_MARKETS);
-    cache.invalidate(CACHE_MARKET(marketId));
-    cache.invalidate(CACHE_BETTORS(marketId));
-    cache.invalidate(CACHE_FEES);
-  }
-  return result;
+export interface BatchClaimResult {
+  /** Market IDs that were successfully claimed across all batches. */
+  claimedMarketIds: number[];
+  /** Per-batch transaction results, in submission order. */
+  results: TransactionResult[];
+  /** Per-batch errors keyed by batch index (0-based). */
+  errors: { batchIndex: number; marketIds: number[]; message: string }[];
 }
 
 /**
- * Pull a cancel refund for the connected user on a cancelled market.
- * This is the new O(1) per-user refund — replaces the old O(n) admin cancel flow.
+ * Claim winnings for multiple resolved markets in as few transactions as
+ * possible, using `PredictionMarket::claim_batch` (max 10 markets per call).
+ *
+ * Market IDs are chunked into batches of at most MAX_BATCH_CLAIM and submitted
+ * sequentially. A failure in one batch does not abort the remaining batches;
+ * errors are collected and returned alongside the successful results.
  */
-export async function cancelRefund(
+export async function claimBatch(
   publicKey: string,
-  marketId: number,
-  signTransaction: (txXdr: string) => Promise<string>,
-  onSimulated?: (result: PreSimulationResult) => Promise<boolean> | boolean
-): Promise<TransactionResult> {
-  const result = await buildAndSendTx(
-    publicKey,
-    MARKET_CONTRACT_ID,
-    "cancel_refund",
-    [addressVal(publicKey), u64Val(marketId)],
-    signTransaction,
-    onSimulated
-  );
+  marketIds: number[],
+  signTransaction: SignTransactionFn
+): Promise<BatchClaimResult> {
+  const uniqueIds = Array.from(new Set(marketIds));
+  const claimedMarketIds: number[] = [];
+  const results: TransactionResult[] = [];
+  const errors: BatchClaimResult["errors"] = [];
 
-  if (result.success) {
-    cache.invalidate(CACHE_MARKET(marketId));
-    cache.invalidate(CACHE_BET(marketId, publicKey));
-    cache.invalidate(`xlm_balance_${publicKey}`);
+  if (uniqueIds.length === 0) {
+    return { claimedMarketIds, results, errors };
   }
-  return result;
-}
 
-export async function claim(
-  publicKey: string,
-  marketId: number,
-  signTransaction: (txXdr: string) => Promise<string>,
-  onSimulated?: (result: PreSimulationResult) => Promise<boolean> | boolean
-): Promise<TransactionResult> {
-  const result = await buildAndSendTx(
-    publicKey,
-    MARKET_CONTRACT_ID,
-    "claim",
-    [addressVal(publicKey), u64Val(marketId)],
-    signTransaction,
-    onSimulated
-  );
-
-  if (result.success) {
-    cache.invalidate(CACHE_BET(marketId, publicKey));
-    cache.invalidate(CACHE_MARKET(marketId));
-    cache.invalidate(CACHE_FEES);
-    cache.invalidate(`xlm_balance_${publicKey}`);
+  const batches: number[][] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_BATCH_CLAIM) {
+    batches.push(uniqueIds.slice(i, i + MAX_BATCH_CLAIM));
   }
-  return result;
-}
 
-export async function withdrawFees(
-  callerPublicKey: string,
-  recipientAddress: string,
-  signTransaction: (txXdr: string) => Promise<string>,
-  onSimulated?: (result: PreSimulationResult) => Promise<boolean> | boolean
-): Promise<TransactionResult> {
-  const result = await buildAndSendTx(
-    callerPublicKey,
-    MARKET_CONTRACT_ID,
-    "withdraw_fees",
-    [addressVal(callerPublicKey), addressVal(recipientAddress)],
-    signTransaction,
-    onSimulated
-  );
+  for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
+    const batch = batches[batchIndex];
+    try {
+      const args: xdr.ScVal[] = [
+        addressVal(publicKey),
+        xdr.ScVal.scvVec(batch.map((id) => u64Val(id))),
+      ];
 
-  if (result.success) {
-    cache.invalidate(CACHE_FEES);
+      const result = await buildAndSendTx(
+        publicKey,
+        MARKET_CONTRACT_ID,
+        "claim_batch",
+        args,
+        signTransaction
+      );
+
+      results.push(result);
+      claimedMarketIds.push(...batch);
+
+      // Invalidate cached bet rows for the claimed markets so the portfolio
+      // reflects the updated claim status on the next read.
+      for (const id of batch) {
+        cache.remove(CACHE_BET(id, publicKey));
+      }
+    } catch (err) {
+      errors.push({
+        batchIndex,
+        marketIds: batch,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
-  return result;
-}
 
-export async function addResolver(
-  adminPublicKey: string,
-  resolverAddress: string,
-  signTransaction: (txXdr: string) => Promise<string>,
-  onSimulated?: (result: PreSimulationResult) => Promise<boolean> | boolean
-): Promise<TransactionResult> {
-  return buildAndSendTx(
-    adminPublicKey,
-    MARKET_CONTRACT_ID,
-    "add_resolver",
-    [addressVal(adminPublicKey), addressVal(resolverAddress)],
-    signTransaction,
-    onSimulated
-  );
-}
+  // Invalidate aggregate caches so balances and market rows refresh.
+  cache.remove(CACHE_MARKETS);
+  cache.remove(CACHE_FEES);
 
-export async function removeResolver(
-  adminPublicKey: string,
-  resolverAddress: string,
-  signTransaction: (txXdr: string) => Promise<string>,
-  onSimulated?: (result: PreSimulationResult) => Promise<boolean> | boolean
-): Promise<TransactionResult> {
-  return buildAndSendTx(
-    adminPublicKey,
-    MARKET_CONTRACT_ID,
-    "remove_resolver",
-    [addressVal(adminPublicKey), addressVal(resolverAddress)],
-    signTransaction,
-    onSimulated
-  );
-}
-
-export async function addFeeRecipient(
-  adminPublicKey: string,
-  recipientAddress: string,
-  signTransaction: (txXdr: string) => Promise<string>,
-  onSimulated?: (result: PreSimulationResult) => Promise<boolean> | boolean
-): Promise<TransactionResult> {
-  return buildAndSendTx(
-    adminPublicKey,
-    MARKET_CONTRACT_ID,
-    "add_fee_recipient",
-    [addressVal(adminPublicKey), addressVal(recipientAddress)],
-    signTransaction,
-    onSimulated
-  );
+  return { claimedMarketIds, results, errors };
 }

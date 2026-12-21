@@ -92,6 +92,14 @@ export type MarketSort = "newest" | "volume" | "ending_soon" | "bettors";
 
 // ── Transaction Result ───────────────────────────────────────────────────────
 
+export type TxStage =
+  | "idle"
+  | "signing"
+  | "submitting"
+  | "confirming"
+  | "success"
+  | "error";
+
 export interface TransactionResult {
   success: boolean;
   hash?: string;

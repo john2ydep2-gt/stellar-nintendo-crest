@@ -3,17 +3,10 @@
 import { useState, useCallback } from "react";
 import { placeBet } from "@/services/market";
 import { useWallet } from "@/hooks/useWallet";
-import type { TransactionResult, AppError } from "@/types";
+import type { TransactionResult, AppError, TxStage } from "@/types";
 import type { PreSimulationResult } from "@/services/soroban";
 
-export type TxStage =
-  | "idle"
-  | "simulating"
-  | "building"
-  | "signing"
-  | "submitting"
-  | "confirmed"
-  | "failed";
+export type { TxStage };
 
 export interface OptimisticBet {
   id: string;
